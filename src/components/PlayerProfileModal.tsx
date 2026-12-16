@@ -1,21 +1,38 @@
 import React, { useEffect, useState } from 'react';
-import { Award, Check, Cloud, HardDrive, Sparkles, Trophy, X } from 'lucide-react';
+import { Award, Check, Cloud, Coins, Flame, HardDrive, Trophy, X } from 'lucide-react';
 import {
   PLAYER_AVATARS,
   PlayerProfile,
+  getEquippedTitleLabel,
   getLevelProgress,
   updatePlayerIdentity,
 } from '../services/playerProfileService';
 import { isFirebaseConnected } from '../services/roomService';
+import { GameId } from '../types/game';
 import { soundEngine } from '../utils/soundEngine';
 
 interface Props {
   isOpen: boolean;
   profile: PlayerProfile;
   onClose: () => void;
+  onOpenQuestsAndBadges?: () => void;
 }
 
-export const PlayerProfileModal: React.FC<Props> = ({ isOpen, profile, onClose }) => {
+const GAME_LABELS: Array<{ id: GameId; label: string }> = [
+  { id: 'pool', label: '8-Ball Pool' },
+  { id: 'tawla31', label: 'طاولة ٣١' },
+  { id: 'koutchina', label: 'كوتشينة' },
+  { id: 'ludo', label: 'Ludo Club' },
+  { id: 'domino', label: 'Dominoes' },
+  { id: 'chess', label: '3D Chess' },
+];
+
+export const PlayerProfileModal: React.FC<Props> = ({
+  isOpen,
+  profile,
+  onClose,
+  onOpenQuestsAndBadges,
+}) => {
   const [nickname, setNickname] = useState(profile.nickname);
   const [avatar, setAvatar] = useState(profile.avatar);
   const [saving, setSaving] = useState(false);
@@ -30,6 +47,7 @@ export const PlayerProfileModal: React.FC<Props> = ({ isOpen, profile, onClose }
   if (!isOpen) return null;
 
   const progress = getLevelProgress(profile.xp);
+  const equippedTitleLabel = getEquippedTitleLabel(profile);
   const cloudActive = isFirebaseConnected();
   const winRate =
     profile.totalMatches > 0
@@ -53,8 +71,13 @@ export const PlayerProfileModal: React.FC<Props> = ({ isOpen, profile, onClose }
             <span className="text-2xl leading-none">{avatar}</span>
             <div className="min-w-0">
               <h2 className="font-display text-lg font-bold text-amber-100 truncate">
-                Player Profile
+                Player Stats Card
               </h2>
+              {equippedTitleLabel && (
+                <div className="text-[11px] font-bold text-amber-300 truncate">
+                  {equippedTitleLabel}
+                </div>
+              )}
               <p className="text-[11px] text-slate-400 flex items-center gap-1 truncate">
                 {cloudActive ? (
                   <>
@@ -80,64 +103,87 @@ export const PlayerProfileModal: React.FC<Props> = ({ isOpen, profile, onClose }
           </button>
         </div>
 
-        <form onSubmit={handleSave} className="p-4 sm:p-5 space-y-4 overflow-y-auto custom-scroll">
-          {/* Level & XP Progress Banner */}
-          <div className="rounded-xl bg-slate-900/90 border border-amber-400/25 p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between">
+        <form onSubmit={handleSave} className="p-4 sm:p-5 space-y-3.5 overflow-y-auto custom-scroll">
+          {/* Level, XP Progress & Coins Banner */}
+          <div className="rounded-xl bg-slate-900/90 border border-amber-400/25 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <span className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-amber-500/25 to-amber-300/15 border border-amber-400/40 text-amber-200 font-display font-bold text-sm">
+                <span className="px-2.5 py-0.5 rounded-lg bg-gradient-to-r from-amber-500/25 to-amber-300/15 border border-amber-400/40 text-amber-200 font-display font-bold text-sm">
                   Level {progress.level}
                 </span>
                 <span className="text-xs font-mono-tabular text-slate-300">
-                  {profile.xp} XP Total
+                  {progress.currentLevelXp}/{progress.xpForNextLevel} XP
                 </span>
               </div>
-              <span className="text-[11px] font-mono-tabular text-amber-300/90">
-                {progress.currentLevelXp} / {progress.xpForNextLevel} XP
+              <span className="font-mono-tabular text-xs sm:text-sm font-bold text-amber-300 flex items-center gap-1">
+                <Coins className="w-3.5 h-3.5" />
+                <span>{profile.coins} 🪙</span>
               </span>
             </div>
 
-            <div className="w-full h-2.5 rounded-full bg-slate-950 overflow-hidden border border-slate-800">
+            <div className="w-full h-2 rounded-full bg-slate-950 overflow-hidden border border-slate-800">
               <div
                 className="h-full rounded-full bg-gradient-to-r from-amber-500 via-yellow-300 to-emerald-400 transition-all duration-300"
                 style={{ width: `${Math.max(4, progress.progressPct)}%` }}
               />
             </div>
             <div className="text-[11px] text-slate-400">
-              Earn +100 XP per win and +35 XP for every completed match.
+              +100 XP &amp; +75 🪙 on win · +35 XP &amp; +20 🪙 on match complete
             </div>
           </div>
 
-          {/* Stats Grid */}
+          {/* Core Stats Grid (Matches, Win Rate %, Current Win Streak) */}
           <div className="grid grid-cols-3 gap-2">
-            <div className="rounded-xl bg-slate-900/75 border border-slate-800 p-2.5 text-center">
-              <Trophy className="w-4 h-4 text-amber-300 mx-auto mb-1" />
-              <div className="font-mono-tabular text-base font-bold text-slate-100">
-                {profile.totalWins}
-              </div>
-              <div className="text-[10px] text-slate-400">Wins ({winRate}%)</div>
-            </div>
-            <div className="rounded-xl bg-slate-900/75 border border-slate-800 p-2.5 text-center">
-              <Award className="w-4 h-4 text-emerald-400 mx-auto mb-1" />
-              <div className="font-mono-tabular text-base font-bold text-slate-100">
+            <div className="rounded-xl bg-slate-900/75 border border-slate-800 p-2 text-center">
+              <Award className="w-4 h-4 text-emerald-400 mx-auto mb-0.5" />
+              <div className="font-mono-tabular text-sm sm:text-base font-bold text-slate-100">
                 {profile.totalMatches}
               </div>
               <div className="text-[10px] text-slate-400">Matches</div>
             </div>
-            <div className="rounded-xl bg-slate-900/75 border border-slate-800 p-2.5 text-center">
-              <Sparkles className="w-4 h-4 text-sky-400 mx-auto mb-1" />
-              <div className="font-mono-tabular text-base font-bold text-slate-100">
-                {profile.unlockedCues.length + profile.unlockedBoards.length}
+            <div className="rounded-xl bg-slate-900/75 border border-slate-800 p-2 text-center">
+              <Trophy className="w-4 h-4 text-amber-300 mx-auto mb-0.5" />
+              <div className="font-mono-tabular text-sm sm:text-base font-bold text-slate-100">
+                {winRate}%
               </div>
               <div className="text-[10px] text-slate-400">
-                {profile.unlockedCues.length} Cues · {profile.unlockedBoards.length} Boards
+                Win Rate ({profile.totalWins}W)
+              </div>
+            </div>
+            <div className="rounded-xl bg-slate-900/75 border border-slate-800 p-2 text-center">
+              <Flame className="w-4 h-4 text-orange-400 mx-auto mb-0.5" />
+              <div className="font-mono-tabular text-sm sm:text-base font-bold text-slate-100">
+                {profile.winStreak}
+              </div>
+              <div className="text-[10px] text-slate-400">
+                Win Streak
               </div>
             </div>
           </div>
 
-          {/* Nickname */}
+          {/* Per-Game Win Breakdown Across All 6 Games */}
+          <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-2.5 space-y-1.5">
+            <div className="text-[11px] font-bold text-amber-200">
+              انتصاراتك في الألعاب الستة · Wins Breakdown
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {GAME_LABELS.map((g) => (
+                <div
+                  key={g.id}
+                  className="rounded-lg bg-slate-950/75 border border-slate-800/80 px-2 py-1 flex items-center justify-between gap-1 text-[11px]"
+                >
+                  <span className="text-slate-300 truncate">{g.label}</span>
+                  <span className="font-mono-tabular font-bold text-amber-300 shrink-0">
+                    {profile.gameWins?.[g.id] ?? 0}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Nickname (16px min font size) */}
           <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">
+            <label className="block text-xs font-medium text-slate-300 mb-1">
               Nickname
             </label>
             <input
@@ -152,7 +198,7 @@ export const PlayerProfileModal: React.FC<Props> = ({ isOpen, profile, onClose }
 
           {/* Avatar Picker */}
           <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">
+            <label className="block text-xs font-medium text-slate-300 mb-1">
               Avatar Crest
             </label>
             <div className="grid grid-cols-4 gap-2">
@@ -178,6 +224,21 @@ export const PlayerProfileModal: React.FC<Props> = ({ isOpen, profile, onClose }
               })}
             </div>
           </div>
+
+          {onOpenQuestsAndBadges && (
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.uiClick();
+                onClose();
+                onOpenQuestsAndBadges();
+              }}
+              className="w-full min-h-[44px] rounded-xl border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 text-amber-100 text-xs sm:text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Award className="w-4 h-4 text-amber-300" />
+              <span>الأوسمة والمهام اليومية والخصوم</span>
+            </button>
+          )}
 
           <button
             type="submit"

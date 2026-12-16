@@ -21,6 +21,7 @@ export interface CarvedBoard31Props {
   customBoards?: CustomTawlaBoard[];
   onPointClick: (pt: number) => void;
   onBearOffClick: (player: 0 | 1) => void;
+  centerOverlay?: React.ReactNode;
 }
 
 const TOP_LEFT = [12, 13, 14, 15, 16, 17];
@@ -68,6 +69,7 @@ export const CarvedBoard31: React.FC<CarvedBoard31Props> = ({
   customBoards = [],
   onPointClick,
   onBearOffClick,
+  centerOverlay,
 }) => {
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
 
@@ -482,6 +484,13 @@ export const CarvedBoard31: React.FC<CarvedBoard31Props> = ({
           )}
         </button>
       </div>
+
+      {/* Inside-Board Center Dice & Roll Overlay */}
+      {centerOverlay && (
+        <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-30">
+          {centerOverlay}
+        </div>
+      )}
     </div>
   );
 };

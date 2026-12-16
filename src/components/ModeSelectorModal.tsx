@@ -1,14 +1,18 @@
-import React, { useEffect, useState } from 'react';
-import { Bot, Users, Globe, Play, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Bot, Users, Globe, Play, X, Zap, Loader2 } from 'lucide-react';
 import {
   AIDifficulty,
   ChessTimeControl,
   DominoRuleset,
   GameCatalogItem,
   GameLaunchConfig,
+  KoutchinaMode,
   LudoVariant,
   PlayMode,
 } from '../types/game';
+import { KOUTCHINA_MODES } from '../games/koutchina/types';
+import { cancelQuickMatch, findOrWaitQuickMatch } from '../services/roomService';
+import { getEquippedTitleLabel, loadPlayerProfile } from '../services/playerProfileService';
 import { soundEngine } from '../utils/soundEngine';
 import { MultiplayerModal } from './MultiplayerModal';
 
@@ -49,11 +53,27 @@ export const ModeSelectorModal: React.FC<Props> = ({
   const [dominoRuleset, setDominoRuleset] = useState<DominoRuleset>('allFives');
   const [dominoTarget, setDominoTarget] = useState<number>(100);
   const [chessTimeControl, setChessTimeControl] = useState<ChessTimeControl>('rapid10');
+  const [koutchinaMode, setKoutchinaMode] = useState<KoutchinaMode>('basra');
+  const [searchingQuickMatch, setSearchingQuickMatch] = useState(false);
+  const quickMatchCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      quickMatchCleanupRef.current?.();
+      quickMatchCleanupRef.current = null;
+    };
+  }, [game]);
 
   if (!game) return null;
 
   const playerCount =
-    game.id === 'ludo' ? (ludoVariant === '2p' ? 2 : 4) : 2;
+    game.id === 'ludo'
+      ? ludoVariant === '2p'
+        ? 2
+        : 4
+      : game.id === 'koutchina' && koutchinaMode === 'estimation'
+      ? 4
+      : 2;
 
   const handleStartOffline = () => {
     soundEngine.uiClick();
@@ -72,6 +92,7 @@ export const ModeSelectorModal: React.FC<Props> = ({
         dominoRuleset,
         dominoTarget,
         chessTimeControl,
+        koutchinaMode,
       });
     } else if (mode === 'local') {
       const names = localNames
@@ -87,6 +108,7 @@ export const ModeSelectorModal: React.FC<Props> = ({
         dominoRuleset,
         dominoTarget,
         chessTimeControl,
+        koutchinaMode,
       });
     }
   };
@@ -146,6 +168,79 @@ export const ModeSelectorModal: React.FC<Props> = ({
               );
             })}
           </div>
+
+          {/* One-Tap Quick Matchmaking ("لعب عشوائي سريع") */}
+          {!searchingQuickMatch ? (
+            <button
+              type="button"
+              onClick={async () => {
+                soundEngine.uiClick();
+                setSearchingQuickMatch(true);
+                const profile = loadPlayerProfile();
+                const titleLabel = getEquippedTitleLabel(profile);
+                const stop = await findOrWaitQuickMatch({
+                  gameId: game.id,
+                  playerName: playerName.trim() || profile.nickname || 'Player',
+                  avatar: profile.avatar,
+                  titleLabel,
+                  gameConfig: {
+                    ludoVariant: game.id === 'ludo' ? '2p' : ludoVariant,
+                    dominoRuleset,
+                    dominoTarget,
+                    chessTimeControl,
+                    koutchinaMode,
+                  },
+                  onMatched: ({ room, seatIndex, isHost }) => {
+                    quickMatchCleanupRef.current = null;
+                    setSearchingQuickMatch(false);
+                    const playersArr = Object.values(room.players || {}).sort(
+                      (a, b) => a.seatIndex - b.seatIndex
+                    );
+                    onLaunch({
+                      gameId: game.id,
+                      mode: 'online',
+                      difficulty: 'medium',
+                      playerCount: room.maxPlayers,
+                      playerNames: playersArr.map((p) => p.name),
+                      ludoVariant: room.gameConfig?.ludoVariant || '2p',
+                      dominoRuleset: room.gameConfig?.dominoRuleset || dominoRuleset,
+                      dominoTarget: room.gameConfig?.dominoTarget || dominoTarget,
+                      chessTimeControl: room.gameConfig?.chessTimeControl || chessTimeControl,
+                      koutchinaMode: room.gameConfig?.koutchinaMode || koutchinaMode,
+                      roomCode: room.code,
+                      localPlayerIndex: seatIndex,
+                      isHost,
+                    });
+                  },
+                });
+                quickMatchCleanupRef.current = stop;
+              }}
+              className="w-full min-h-[46px] rounded-xl bg-gradient-to-r from-emerald-600/30 via-emerald-500/20 to-amber-500/25 hover:from-emerald-600/40 hover:to-amber-500/35 border border-emerald-400/50 text-emerald-100 text-xs sm:text-sm font-bold flex items-center justify-center gap-2 cursor-pointer transition shadow-md"
+            >
+              <Zap className="w-4 h-4 text-amber-300 shrink-0" />
+              <span>لعب عشوائي سريع (ضد منافس أونلاين)</span>
+            </button>
+          ) : (
+            <div className="w-full rounded-xl bg-emerald-500/15 border border-emerald-400/50 px-3 py-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-emerald-200">
+                <Loader2 className="w-4 h-4 animate-spin text-amber-300 shrink-0" />
+                <span>جاري البحث عن منافس متاح...</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  soundEngine.uiClick();
+                  quickMatchCleanupRef.current?.();
+                  quickMatchCleanupRef.current = null;
+                  void cancelQuickMatch(game.id);
+                  setSearchingQuickMatch(false);
+                }}
+                className="min-h-[36px] px-3 rounded-lg bg-rose-500/20 border border-rose-400/45 text-rose-200 text-xs font-bold cursor-pointer"
+              >
+                إلغاء
+              </button>
+            </div>
+          )}
 
           {/* Offline game-specific settings */}
           {mode !== 'online' && game.id === 'ludo' && (
@@ -261,6 +356,30 @@ export const ModeSelectorModal: React.FC<Props> = ({
             </div>
           )}
 
+          {mode !== 'online' && game.id === 'koutchina' && (
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                نوع لعبة الكوتشينة
+              </label>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                {KOUTCHINA_MODES.map((km) => (
+                  <button
+                    key={km.id}
+                    type="button"
+                    onClick={() => setKoutchinaMode(km.id)}
+                    className={`min-h-[44px] px-2 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                      koutchinaMode === km.id
+                        ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                        : 'bg-slate-900/70 border-slate-700/70 text-slate-300'
+                    }`}
+                  >
+                    {km.titleAr}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Mode-Specific Content */}
           {mode === 'ai' && (
             <div className="space-y-3.5">
@@ -350,6 +469,7 @@ export const ModeSelectorModal: React.FC<Props> = ({
               initialDominoRuleset={dominoRuleset}
               initialDominoTarget={dominoTarget}
               initialChessTimeControl={chessTimeControl}
+              initialKoutchinaMode={koutchinaMode}
               onClose={onClose}
               onLaunch={onLaunch}
               onOpenServerSettings={onOpenFirebaseModal}

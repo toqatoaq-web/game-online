@@ -1,13 +1,17 @@
-const CACHE_NAME = 'majlis-royale-v2';
+const CACHE_NAME = 'amir-games-v3';
+const PRECACHE_BUNDLES = /*__PRECACHE_BUNDLES__*/[];
 const CORE_ASSETS = [
   '/',
   '/index.html',
   '/manifest.json',
   '/icon.svg',
+  '/icon-192.png',
+  '/icon-512.png',
   '/pwa-192x192.png',
   '/pwa-512x512.png',
   '/pwa-maskable-512x512.png',
   '/apple-touch-icon.png',
+  ...PRECACHE_BUNDLES,
 ];
 
 self.addEventListener('install', (event) => {
@@ -39,7 +43,7 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  // Bypass non-HTTP schemes and live Firebase Realtime Database endpoints
+  // Bypass non-HTTP schemes and live Firebase Realtime Database / Google APIs
   if (
     !url.protocol.startsWith('http') ||
     url.hostname.includes('firebaseio.com') ||
@@ -49,26 +53,34 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // SPA navigation requests: network-first with offline /index.html fallback
+  // SPA navigation requests: Cache-First with network fallback to preserve Vercel bandwidth,
+  // or fallback to cached /index.html offline
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response && response.ok) {
-            const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', clone));
-          }
-          return response;
-        })
-        .catch(() => caches.match('/index.html'))
+      caches.match('/index.html').then((cachedHtml) => {
+        if (cachedHtml) {
+          return cachedHtml;
+        }
+        return fetch(request)
+          .then((response) => {
+            if (response && response.ok) {
+              const clone = response.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', clone));
+            }
+            return response;
+          })
+          .catch(() => caches.match('/index.html'));
+      })
     );
     return;
   }
 
-  // Static JS, CSS, image, and font assets: cache-first with background revalidation
+  // Strict Cache-First for all static JS, CSS, image, icon, and font assets
+  // so repeat sessions never re-download immutable bundles from Vercel
   event.respondWith(
     caches.match(request).then((cached) => {
-      const networkFetch = fetch(request)
+      if (cached) return cached;
+      return fetch(request)
         .then((response) => {
           if (
             response &&
@@ -81,8 +93,6 @@ self.addEventListener('fetch', (event) => {
           return response;
         })
         .catch(() => cached);
-
-      return cached || networkFetch;
     })
   );
 });

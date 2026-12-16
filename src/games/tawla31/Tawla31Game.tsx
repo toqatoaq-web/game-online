@@ -3,18 +3,31 @@ import {
   Check,
   Dices,
   ImagePlus,
+  Lock,
   Palette,
   RotateCcw,
+  RotateCw,
   Trash2,
   Trophy,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import { GameLaunchConfig, RoomData } from '../../types/game';
 import { GameShell } from '../../components/GameShell';
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
-import { subscribeToRoom, updateRoomState } from '../../services/roomService';
-import { awardMatchXp, syncProfileUnlocks } from '../../services/playerProfileService';
+import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { reportTournamentMatchWinner } from '../../services/tournamentService';
+import {
+  awardMatchXp,
+  getItemPrice,
+  isProfileItemUnlocked,
+  loadPlayerProfile,
+  PlayerProfile,
+  purchaseCosmeticItem,
+  subscribePlayerProfile,
+  syncProfileUnlocks,
+} from '../../services/playerProfileService';
 import {
   BUILTIN_BOARD_PRESETS,
   CustomTawlaBoard,
@@ -55,15 +68,23 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
   const [rolling, setRolling] = useState(false);
   const [isStepping, setIsStepping] = useState(false);
 
-  const [boardTheme, setBoardTheme] = useState<Tawla31BoardThemeId>(() =>
-    loadActiveBoardThemeId()
-  );
+  const [profile, setProfile] = useState<PlayerProfile>(() => loadPlayerProfile());
+  const [boardTheme, setBoardTheme] = useState<Tawla31BoardThemeId>(() => {
+    const saved = loadActiveBoardThemeId();
+    const prof = loadPlayerProfile();
+    return isProfileItemUnlocked(prof, `tawla31:${saved}`) ? saved : 'roseMarble';
+  });
   const [customBoards, setCustomBoards] = useState<CustomTawlaBoard[]>(() =>
     loadCustomTawlaBoards()
   );
   const [showWoodModal, setShowWoodModal] = useState(false);
+  const [boardRotation, setBoardRotation] = useState<0 | 90 | 180 | 270>(0);
+  const [zoomScale, setZoomScale] = useState<1 | 1.35 | 1.7>(1);
+  const [themeMsg, setThemeMsg] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => subscribePlayerProfile(setProfile), []);
 
   const [turnUndoStack, setTurnUndoStack] = useState<Tawla31State[]>([]);
   const [turnMovesComplete, setTurnMovesComplete] = useState(false);
@@ -98,7 +119,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       matchXpAwardedRef.current = false;
       return;
     }
-    if (matchXpAwardedRef.current) return;
+    if (config.isSpectator || matchXpAwardedRef.current) return;
     matchXpAwardedRef.current = true;
     const won =
       config.mode === 'local' ||
@@ -109,13 +130,36 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       won,
       matchKey: `tawla31-${config.roomCode || 'local'}-${state.roundNumber}-${state.turnId}-${state.matchWinner}`,
     });
-  }, [state.matchWinner, state.roundNumber, state.turnId, config.mode, config.roomCode, config.localPlayerIndex]);
+    if (won && config.mode === 'online' && config.tournamentCode && config.tournamentMatchId) {
+      void reportTournamentMatchWinner({
+        tournamentCode: config.tournamentCode,
+        matchId: config.tournamentMatchId,
+        winnerId: getOrCreatePlayerId(),
+      });
+    }
+  }, [
+    state.matchWinner,
+    state.roundNumber,
+    state.turnId,
+    config.mode,
+    config.roomCode,
+    config.localPlayerIndex,
+    config.isSpectator,
+    config.tournamentCode,
+    config.tournamentMatchId,
+  ]);
 
   const { ref: boardBoxRef, width: wrapW, height: wrapH } = useElementSize<HTMLDivElement>();
-  const boardH = wrapW > 0 && wrapH > 0 ? Math.min(wrapH, Math.round(wrapW / 1.05)) : undefined;
-  const boardW = boardH && wrapW > 0 ? Math.min(wrapW, Math.round(boardH * 1.58)) : undefined;
+  const isRotatedQuarter = boardRotation === 90 || boardRotation === 270;
+  const availW = isRotatedQuarter ? wrapH : wrapW;
+  const availH = isRotatedQuarter ? wrapW : wrapH;
+  const boardH = availW > 0 && availH > 0 ? Math.min(availH, Math.round(availW / 1.05)) : undefined;
+  const boardW = boardH && availW > 0 ? Math.min(availW, Math.round(boardH * 1.58)) : undefined;
+  const visualW = boardW && boardH ? (isRotatedQuarter ? boardH : boardW) : undefined;
+  const visualH = boardW && boardH ? (isRotatedQuarter ? boardW : boardH) : undefined;
 
   const isHumanTurn =
+    !config.isSpectator &&
     state.roundWinner === null &&
     state.matchWinner === null &&
     (config.mode === 'local' ||
@@ -124,6 +168,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
 
   const syncOnline = useCallback(
     async (next: Tawla31State) => {
+      if (config.isSpectator) return;
       if (config.mode === 'online' && config.roomCode) {
         await updateRoomState(config.roomCode, {
           gameState: next,
@@ -132,14 +177,16 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
         });
       }
     },
-    [config.mode, config.roomCode]
+    [config.mode, config.roomCode, config.isSpectator]
   );
 
+  const spectatorHydratedRef = useRef(false);
   useEffect(() => {
     if (config.mode !== 'online' || !config.roomCode) return;
+    spectatorHydratedRef.current = false;
     const unsub = subscribeToRoom<Tawla31State>(config.roomCode, (room: RoomData<Tawla31State> | null) => {
       if (!room) return;
-      if (!room.gameState && config.isHost) {
+      if (!room.gameState && config.isHost && !config.isSpectator) {
         const seeded = { ...stateRef.current, turnId: Math.max(1, stateRef.current.turnId) };
         setState(seeded);
         updateRoomState(config.roomCode!, {
@@ -149,7 +196,9 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
         });
         return;
       }
-      if (room.gameState && room.gameState.turnId > stateRef.current.turnId) {
+      const needsSpectatorInit = Boolean(config.isSpectator && !spectatorHydratedRef.current);
+      if (room.gameState && (needsSpectatorInit || room.gameState.turnId > stateRef.current.turnId)) {
+        spectatorHydratedRef.current = true;
         clearPendingTimers();
         setState(room.gameState);
         setSelectedPoint(null);
@@ -159,7 +208,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       }
     });
     return () => unsub();
-  }, [config.mode, config.roomCode, config.isHost, clearPendingTimers]);
+  }, [config.mode, config.roomCode, config.isHost, config.isSpectator, clearPendingTimers]);
 
   // Keep selectedDieIndex synced to an unused die automatically
   useEffect(() => {
@@ -433,12 +482,29 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
     syncOnline(fresh);
   };
 
-  const handleSelectTheme = (id: Tawla31BoardThemeId) => {
-    soundEngine.uiClick();
-    setBoardTheme(id);
-    saveActiveBoardThemeId(id);
-    syncProfileUnlocks();
-    setShowWoodModal(false);
+  const handleSelectTheme = async (id: Tawla31BoardThemeId) => {
+    const itemKey = `tawla31:${id}`;
+    if (isProfileItemUnlocked(profile, itemKey)) {
+      soundEngine.uiClick();
+      setBoardTheme(id);
+      saveActiveBoardThemeId(id);
+      syncProfileUnlocks();
+      setThemeMsg(null);
+      setShowWoodModal(false);
+      return;
+    }
+    const res = await purchaseCosmeticItem(itemKey);
+    if (res.ok) {
+      soundEngine.winFanfare();
+      setBoardTheme(id);
+      saveActiveBoardThemeId(id);
+      setThemeMsg(null);
+      setShowWoodModal(false);
+    } else {
+      soundEngine.uiClick();
+      setThemeMsg(res.error);
+      window.setTimeout(() => setThemeMsg(null), 2400);
+    }
   };
 
   const handleCustomUploadChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -494,124 +560,204 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       onExit={onExit}
       onRestart={handleRestartMatch}
       headerRightExtra={
-        <button
-          type="button"
-          onClick={() => {
-            soundEngine.uiClick();
-            setShowWoodModal(true);
-          }}
-          aria-label="Wood & Board Surface Themes"
-          className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1.5 cursor-pointer"
-        >
-          <Palette className="w-4 h-4 text-amber-300" />
-          <span className="hidden sm:inline">Wood</span>
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.uiClick();
+              setBoardRotation((r) => (((r + 90) % 360) as 0 | 90 | 180 | 270));
+            }}
+            aria-label="تدوير اللوحة"
+            title="تدوير اللوحة"
+            className="min-h-[44px] px-2 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
+          >
+            <RotateCw className="w-4 h-4 text-amber-300" />
+            <span className="hidden sm:inline">تدوير</span>
+            {boardRotation !== 0 && (
+              <span className="text-[10px] font-mono-tabular text-amber-300">{boardRotation}°</span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.uiClick();
+              setZoomScale((z) => (z === 1 ? 1.35 : z === 1.35 ? 1.7 : 1));
+            }}
+            aria-label="تقريب اللوحة"
+            title="تقريب اللوحة"
+            className={`min-h-[44px] px-2 rounded-xl text-xs font-medium flex items-center gap-1 cursor-pointer ${
+              zoomScale > 1 ? 'bg-amber-500/20 text-amber-200 border border-amber-400/40' : 'text-amber-200 hover:bg-white/5'
+            }`}
+          >
+            <ZoomIn className="w-4 h-4 text-amber-300" />
+            <span className="hidden sm:inline">تقريب</span>
+            {zoomScale > 1 && (
+              <span className="text-[10px] font-mono-tabular text-amber-300">{zoomScale}x</span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.uiClick();
+              setShowWoodModal(true);
+            }}
+            aria-label="Wood & Board Surface Themes"
+            className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1.5 cursor-pointer"
+          >
+            <Palette className="w-4 h-4 text-amber-300" />
+            <span className="hidden sm:inline">Wood</span>
+          </button>
+        </div>
       }
     >
-      <div className="flex-1 min-h-0 flex flex-col p-2 sm:p-3 gap-2 overflow-hidden">
-        {/* Match Scoreboard, Interactive Priority Dice & Undo/Confirm Controls */}
-        <div className="shrink-0 grid grid-cols-3 items-center gap-2 px-3 py-1.5 rounded-xl glass-card">
-          <div className={`min-w-0 ${state.currentPlayer === 0 ? 'opacity-100' : 'opacity-65'}`}>
-            <div className="text-xs sm:text-sm font-bold text-amber-100 truncate">
-              {config.playerNames[0] || 'Ivory'}
-            </div>
-            <div className="font-mono-tabular text-xs text-slate-300">
-              Score: <strong className="text-amber-300">{state.scores[0]}</strong> / 31
+      <div className="flex-1 min-h-0 flex flex-col p-1 sm:p-2 gap-1.5 overflow-hidden">
+        {/* Fixed-Height Match Scoreboard (Never shifts when dice roll or confirm appears) */}
+        <div className="h-10 sm:h-11 shrink-0 grid grid-cols-3 items-center gap-2 px-3 rounded-xl glass-card">
+          <div className={`min-w-0 flex items-center gap-2 ${state.currentPlayer === 0 ? 'opacity-100' : 'opacity-65'}`}>
+            <span className="w-2.5 h-2.5 rounded-full bg-amber-200 border border-amber-600 shrink-0" />
+            <div className="min-w-0 leading-tight">
+              <div className="text-xs font-bold text-amber-100 truncate">
+                {config.playerNames[0] || 'Ivory'}
+              </div>
+              <div className="font-mono-tabular text-[10px] text-slate-300">
+                <strong className="text-amber-300">{state.scores[0]}</strong> / 31
+              </div>
             </div>
           </div>
 
-          <div className="flex items-center justify-center gap-1.5 flex-wrap">
-            {state.hasRolled ? (
-              <>
-                <TumblingDice
-                  dice={state.dice}
-                  usedIndices={state.usedDiceIndices}
-                  rolling={rolling}
-                  size="sm"
-                  selectedDieIndex={isHumanTurn ? selectedDieIndex : null}
-                  onSelectDie={isHumanTurn ? handleSelectDiePriority : undefined}
-                />
-                {isHumanTurn && turnUndoStack.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleUndoStep}
-                    disabled={isStepping}
-                    aria-label="Undo Move"
-                    className="min-h-[44px] min-w-[44px] px-2.5 rounded-xl border border-amber-400/45 bg-slate-900/80 text-amber-200 text-xs font-semibold flex items-center justify-center gap-1 hover:bg-white/10 disabled:opacity-45 cursor-pointer"
-                  >
-                    <RotateCcw className="w-4 h-4" />
-                    <span className="hidden sm:inline">Undo</span>
-                  </button>
-                )}
-                {isHumanTurn && turnMovesComplete && (
-                  <button
-                    type="button"
-                    onClick={handleConfirmTurn}
-                    disabled={isStepping}
-                    className="min-h-[44px] min-w-[44px] px-3 rounded-xl gold-button text-xs flex items-center justify-center gap-1 disabled:opacity-45 cursor-pointer whitespace-nowrap"
-                  >
-                    <Check className="w-4 h-4" />
-                    <span>Confirm</span>
-                  </button>
-                )}
-              </>
-            ) : (
-              <button
-                type="button"
-                onClick={handleRollDice}
-                disabled={!isHumanTurn || rolling}
-                className="min-h-[44px] min-w-[44px] px-4 rounded-xl gold-button text-xs sm:text-sm flex items-center justify-center gap-1.5 disabled:opacity-45 cursor-pointer whitespace-nowrap"
-              >
-                <Dices className="w-4 h-4" />
-                <span>{isHumanTurn ? 'Roll Dice' : 'Waiting...'}</span>
-              </button>
-            )}
+          <div className="text-center min-w-0 leading-tight">
+            <div className="text-[10px] font-semibold text-amber-300 truncate">
+              {state.currentPlayer === 0
+                ? `${config.playerNames[0] || 'Ivory'} Turn`
+                : `${config.playerNames[1] || 'Obsidian'} Turn`}
+            </div>
+            <div className="text-[10px] text-slate-400 font-mono-tabular">
+              Round {state.roundNumber} · {activeThemeLabel}
+            </div>
           </div>
 
-          <div className={`min-w-0 text-right ${state.currentPlayer === 1 ? 'opacity-100' : 'opacity-65'}`}>
-            <div className="text-xs sm:text-sm font-bold text-slate-200 truncate">
-              {config.playerNames[1] || 'Obsidian'}
+          <div className={`min-w-0 flex items-center justify-end gap-2 text-right ${state.currentPlayer === 1 ? 'opacity-100' : 'opacity-65'}`}>
+            <div className="min-w-0 leading-tight">
+              <div className="text-xs font-bold text-slate-200 truncate">
+                {config.playerNames[1] || 'Obsidian'}
+              </div>
+              <div className="font-mono-tabular text-[10px] text-slate-300">
+                <strong className="text-amber-300">{state.scores[1]}</strong> / 31
+              </div>
             </div>
-            <div className="font-mono-tabular text-xs text-slate-300">
-              Score: <strong className="text-amber-300">{state.scores[1]}</strong> / 31
-            </div>
+            <span className="w-2.5 h-2.5 rounded-full bg-slate-800 border border-amber-300/70 shrink-0" />
           </div>
         </div>
 
-        {/* Carved / Luxury Marble Tawla 31 Board (ResizeObserver scaled) */}
+        {/* Carved / Luxury Marble Tawla 31 Board (ResizeObserver + Rotation + Zoom + Inside Dice + Floating Confirm/Undo) */}
         <div
           ref={boardBoxRef}
-          className="flex-1 min-h-0 w-full max-w-5xl mx-auto flex items-center justify-center overflow-hidden"
+          className="flex-1 min-h-0 w-full max-w-5xl mx-auto relative flex items-center justify-center overflow-hidden"
         >
           <div
-            className="w-full h-full"
-            style={{
-              width: boardW ? `${boardW}px` : '100%',
-              height: boardH ? `${boardH}px` : '100%',
-            }}
+            className={`w-full h-full flex ${
+              zoomScale > 1 ? 'overflow-auto items-start justify-start p-2 custom-scroll' : 'items-center justify-center overflow-hidden'
+            }`}
           >
-            <CarvedBoard31
-              points={state.points}
-              borneOff={state.borneOff}
-              selectedPoint={selectedPoint}
-              targetOptions={targetOptions}
-              canMoveFromPoints={canMoveFromPoints}
-              lockedStartPoint={lockedStartPoint}
-              currentPlayer={state.currentPlayer}
-              boardTheme={boardTheme}
-              customBoards={customBoards}
-              onPointClick={handlePointClick}
-              onBearOffClick={handleBearOffClick}
-            />
+            <div
+              className="relative flex items-center justify-center shrink-0 mx-auto my-auto"
+              style={{
+                width: visualW ? `${Math.round(visualW * zoomScale)}px` : '100%',
+                height: visualH ? `${Math.round(visualH * zoomScale)}px` : '100%',
+              }}
+            >
+              <div
+                style={{
+                  width: boardW ? `${boardW}px` : '100%',
+                  height: boardH ? `${boardH}px` : '100%',
+                  transform: `rotate(${boardRotation}deg) scale(${zoomScale})`,
+                  transformOrigin: 'center center',
+                  transition: 'transform 220ms ease',
+                }}
+              >
+                <CarvedBoard31
+                  points={state.points}
+                  borneOff={state.borneOff}
+                  selectedPoint={selectedPoint}
+                  targetOptions={targetOptions}
+                  canMoveFromPoints={canMoveFromPoints}
+                  lockedStartPoint={lockedStartPoint}
+                  currentPlayer={state.currentPlayer}
+                  boardTheme={boardTheme}
+                  customBoards={customBoards}
+                  onPointClick={handlePointClick}
+                  onBearOffClick={handleBearOffClick}
+                  centerOverlay={
+                    state.roundWinner === null && state.matchWinner === null ? (
+                      <div
+                        className="pointer-events-auto flex items-center justify-center"
+                        style={{ transform: `rotate(${-boardRotation}deg)` }}
+                      >
+                        {state.hasRolled ? (
+                          <div className="px-2.5 py-1.5 rounded-2xl bg-slate-950/75 backdrop-blur-md border border-amber-400/45 shadow-[0_8px_24px_rgba(0,0,0,0.7)] flex items-center gap-1.5">
+                            <TumblingDice
+                              dice={state.dice}
+                              usedIndices={state.usedDiceIndices}
+                              rolling={rolling}
+                              size="sm"
+                              selectedDieIndex={isHumanTurn ? selectedDieIndex : null}
+                              onSelectDie={isHumanTurn ? handleSelectDiePriority : undefined}
+                            />
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={handleRollDice}
+                            disabled={!isHumanTurn || rolling}
+                            className="min-h-[44px] min-w-[44px] px-4 rounded-xl gold-button text-xs sm:text-sm shadow-[0_10px_28px_rgba(0,0,0,0.75)] flex items-center justify-center gap-1.5 disabled:opacity-55 cursor-pointer whitespace-nowrap"
+                          >
+                            <Dices className="w-4 h-4" />
+                            <span>{isHumanTurn ? 'Roll Dice' : 'Waiting...'}</span>
+                          </button>
+                        )}
+                      </div>
+                    ) : null
+                  }
+                />
+              </div>
+            </div>
           </div>
+
+          {/* Floating Confirm & Undo Popup Overlay (زر منبثق inside board frame without resizing board) */}
+          {isHumanTurn && state.hasRolled && (turnUndoStack.length > 0 || turnMovesComplete) && (
+            <div className="absolute bottom-2 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 px-2.5 py-1.5 rounded-2xl bg-slate-950/88 backdrop-blur-md border border-amber-400/45 shadow-[0_10px_30px_rgba(0,0,0,0.75)] pointer-events-auto">
+              {turnUndoStack.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleUndoStep}
+                  disabled={isStepping}
+                  aria-label="Undo Move"
+                  className="min-h-[44px] min-w-[44px] px-3 rounded-xl border border-amber-400/45 bg-slate-900/90 text-amber-200 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-white/10 disabled:opacity-45 cursor-pointer whitespace-nowrap"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  <span>Undo</span>
+                </button>
+              )}
+              {turnMovesComplete && (
+                <button
+                  type="button"
+                  onClick={handleConfirmTurn}
+                  disabled={isStepping}
+                  className="min-h-[44px] min-w-[44px] px-4 rounded-xl gold-button text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-45 cursor-pointer whitespace-nowrap"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>Confirm</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
-        {/* Compact Rule & Active Surface Hint Bar */}
-        <div className="shrink-0 text-center text-[11px] text-slate-400 truncate">
+        {/* Fixed Compact Bottom Hint Strip */}
+        <div className="h-5 shrink-0 text-center text-[11px] text-slate-400 truncate leading-5">
           {lockedStartPoint !== null
             ? 'أول ورقة: Advance your lead checker into opponent home to unlock stack'
-            : state.lastMessage}{' '}
-          · {activeThemeLabel}
+            : state.lastMessage}
         </div>
       </div>
 
@@ -620,7 +766,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-4">
           <div className="glass-panel rounded-2xl w-full max-w-lg max-h-[88dvh] flex flex-col overflow-hidden">
             <div className="px-4 sm:px-5 py-3.5 border-b border-amber-400/15 flex items-center justify-between gap-2 shrink-0">
-              <div>
+              <div className="min-w-0">
                 <h3 className="font-display text-base sm:text-lg font-bold text-amber-100">
                   Wood &amp; Board Surfaces
                 </h3>
@@ -628,19 +774,36 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
                   Luxury marble boards, classic wood &amp; custom uploads
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowWoodModal(false)}
-                aria-label="Close Board Themes"
-                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/5 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-400/35 text-xs font-mono-tabular font-bold text-amber-200">
+                  {profile.coins.toLocaleString()} 🪙
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setThemeMsg(null);
+                    setShowWoodModal(false);
+                  }}
+                  aria-label="Close Board Themes"
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/5 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
+
+            {themeMsg && (
+              <div className="mx-3.5 sm:mx-4 mt-2.5 px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-400/35 text-xs font-semibold text-rose-200 text-center shrink-0">
+                {themeMsg}
+              </div>
+            )}
 
             <div className="p-3.5 sm:p-4 space-y-2.5 overflow-y-auto custom-scroll">
               {BUILTIN_BOARD_PRESETS.map((preset) => {
                 const selected = boardTheme === preset.id;
+                const itemKey = `tawla31:${preset.id}`;
+                const unlocked = isProfileItemUnlocked(profile, itemKey);
+                const price = getItemPrice(itemKey);
                 return (
                   <button
                     key={preset.id}
@@ -649,6 +812,8 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
                     className={`w-full min-h-[60px] rounded-xl p-2.5 border flex items-center gap-3 text-left transition cursor-pointer ${
                       selected
                         ? 'bg-amber-500/15 border-amber-400 shadow-[0_0_16px_rgba(251,191,36,0.2)]'
+                        : !unlocked
+                        ? 'bg-slate-950/75 border-slate-800/85 hover:border-amber-400/45'
                         : 'bg-slate-900/75 border-slate-800 hover:border-slate-600'
                     }`}
                   >
@@ -683,9 +848,14 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
                       <p className="text-[11px] text-slate-400 truncate">{preset.subtitle}</p>
                     </div>
 
-                    {selected && (
+                    {selected ? (
                       <Check className="w-4 h-4 text-amber-300 shrink-0" />
-                    )}
+                    ) : !unlocked && price > 0 ? (
+                      <span className="px-2 py-0.5 rounded-lg bg-amber-500/15 border border-amber-400/35 text-[11px] font-bold text-amber-200 flex items-center gap-1 shrink-0 font-mono-tabular">
+                        <Lock className="w-3 h-3" />
+                        <span>{price} 🪙</span>
+                      </span>
+                    ) : null}
                   </button>
                 );
               })}

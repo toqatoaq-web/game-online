@@ -25,6 +25,22 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+
+          // Inject built JS/CSS bundle URLs into dist/sw.js so SW precaches the app shell cleanly
+          const swPath = path.resolve(distDir, 'sw.js');
+          const bundleDir = path.resolve(distDir, 'assets');
+          if (fs.existsSync(swPath) && fs.existsSync(bundleDir)) {
+            const bundleFiles = fs
+              .readdirSync(bundleDir)
+              .filter((f) => /\.(js|css|woff2?|svg|png)$/i.test(f))
+              .map((f) => `/assets/${f}`);
+            const swSrc = fs.readFileSync(swPath, 'utf-8');
+            const updatedSw = swSrc.replace(
+              '/*__PRECACHE_BUNDLES__*/[]',
+              JSON.stringify(bundleFiles)
+            );
+            fs.writeFileSync(swPath, updatedSw, 'utf-8');
+          }
         },
       },
     ],

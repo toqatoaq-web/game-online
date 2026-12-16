@@ -3,12 +3,15 @@ import {
   ArrowRight,
   Check,
   Copy,
+  Eye,
   Globe,
   Lock,
+  MessageCircle,
   Play,
   RefreshCw,
   Settings,
   Share2,
+  Trophy,
   Wifi,
   WifiOff,
   X,
@@ -18,30 +21,47 @@ import {
   DominoRuleset,
   GameCatalogItem,
   GameLaunchConfig,
+  KoutchinaMode,
   LudoVariant,
   RoomData,
+  TournamentSize,
 } from '../types/game';
+import { KOUTCHINA_MODES } from '../games/koutchina/types';
 import {
+  cleanupExpiredRooms,
   createRoom,
   generateRoomCode,
   getOrCreatePlayerId,
   isFirebaseConfigured,
   isFirebaseConnected,
+  joinAsSpectator,
   joinRoom,
   subscribeToRoom,
   updateRoomState,
 } from '../services/roomService';
+import {
+  createTournament,
+  joinTournament,
+  peekTournament,
+} from '../services/tournamentService';
+import {
+  getEquippedTitleLabel,
+  loadPlayerProfile,
+} from '../services/playerProfileService';
+import { TournamentBracketModal } from './TournamentBracketModal';
 import { soundEngine } from '../utils/soundEngine';
 
 export interface MultiplayerModalProps {
   game: GameCatalogItem;
   initialAction?: 'create' | 'join';
   initialRoomCode?: string;
+  initialTournamentCode?: string;
   initialNickname?: string;
   initialLudoVariant?: LudoVariant;
   initialDominoRuleset?: DominoRuleset;
   initialDominoTarget?: number;
   initialChessTimeControl?: ChessTimeControl;
+  initialKoutchinaMode?: KoutchinaMode;
   embedded?: boolean;
   onClose: () => void;
   onLaunch: (config: GameLaunchConfig) => void;
@@ -52,25 +72,34 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
   game,
   initialAction = 'create',
   initialRoomCode = '',
+  initialTournamentCode = '',
   initialNickname = 'Player 1',
   initialLudoVariant = '4p',
   initialDominoRuleset = 'allFives',
   initialDominoTarget = 100,
   initialChessTimeControl = 'rapid10',
+  initialKoutchinaMode = 'basra',
   embedded = false,
   onClose,
   onLaunch,
   onOpenServerSettings,
 }) => {
   const [roomAction, setRoomAction] = useState<'create' | 'join'>(
-    initialRoomCode ? 'join' : initialAction
+    initialRoomCode || initialTournamentCode ? 'join' : initialAction
   );
   const [nickname, setNickname] = useState(initialNickname);
   const [draftRoomCode, setDraftRoomCode] = useState(() => generateRoomCode());
   const [usePassword, setUsePassword] = useState(false);
   const [roomPassword, setRoomPassword] = useState('');
-  const [joinCode, setJoinCode] = useState(initialRoomCode.toUpperCase());
+  const [joinCode, setJoinCode] = useState(
+    (initialRoomCode || initialTournamentCode).toUpperCase()
+  );
   const [joinPassword, setJoinPassword] = useState('');
+  const [isTournamentMode, setIsTournamentMode] = useState(false);
+  const [tournamentSize, setTournamentSize] = useState<TournamentSize>(4);
+  const [activeTournamentCode, setActiveTournamentCode] = useState<string>(
+    initialTournamentCode ? initialTournamentCode.toUpperCase() : ''
+  );
 
   // Match settings
   const [ludoVariant, setLudoVariant] = useState<LudoVariant>(initialLudoVariant);
@@ -78,10 +107,12 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
   const [dominoTarget, setDominoTarget] = useState<number>(initialDominoTarget);
   const [chessTimeControl, setChessTimeControl] =
     useState<ChessTimeControl>(initialChessTimeControl);
+  const [koutchinaMode, setKoutchinaMode] = useState<KoutchinaMode>(initialKoutchinaMode);
 
   const [activeRoom, setActiveRoom] = useState<RoomData | null>(null);
   const [localSeatIndex, setLocalSeatIndex] = useState(0);
   const [roomError, setRoomError] = useState('');
+  const [canSpectate, setCanSpectate] = useState(false);
   const [roomBusy, setRoomBusy] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -89,11 +120,19 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
     game.id === 'ludo' ? (ludoVariant === '2p' ? 2 : 4) : 2;
 
   useEffect(() => {
+    void cleanupExpiredRooms();
+  }, []);
+
+  useEffect(() => {
     if (initialRoomCode) {
       setJoinCode(initialRoomCode.toUpperCase());
       setRoomAction('join');
+    } else if (initialTournamentCode) {
+      setJoinCode(initialTournamentCode.toUpperCase());
+      setActiveTournamentCode(initialTournamentCode.toUpperCase());
+      setRoomAction('join');
     }
-  }, [initialRoomCode]);
+  }, [initialRoomCode, initialTournamentCode]);
 
   useEffect(() => {
     if (!activeRoom?.code) return;
@@ -117,6 +156,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
           dominoRuleset: updated.gameConfig?.dominoRuleset || dominoRuleset,
           dominoTarget: updated.gameConfig?.dominoTarget || dominoTarget,
           chessTimeControl: updated.gameConfig?.chessTimeControl || chessTimeControl,
+          koutchinaMode: updated.gameConfig?.koutchinaMode || koutchinaMode,
           roomCode: updated.code,
           localPlayerIndex: me ? me.seatIndex : localSeatIndex,
           isHost: updated.hostId === myId,
@@ -131,6 +171,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
     dominoRuleset,
     dominoTarget,
     chessTimeControl,
+    koutchinaMode,
     localSeatIndex,
     onLaunch,
   ]);
@@ -138,19 +179,47 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
   const handleCreateRoom = async (e: React.FormEvent) => {
     e.preventDefault();
     setRoomError('');
+    setCanSpectate(false);
     setRoomBusy(true);
     soundEngine.uiClick();
+    const profile = loadPlayerProfile();
+    const titleLabel = getEquippedTitleLabel(profile);
+
+    if (isTournamentMode) {
+      const t = await createTournament({
+        gameId: game.id,
+        hostName: nickname.trim() || profile.nickname || 'Host',
+        avatar: profile.avatar,
+        size: tournamentSize,
+        password: usePassword ? roomPassword : '',
+        desiredCode: draftRoomCode,
+        gameConfig: {
+          ludoVariant,
+          dominoRuleset,
+          dominoTarget,
+          chessTimeControl,
+          koutchinaMode,
+        },
+      });
+      setRoomBusy(false);
+      setActiveTournamentCode(t.code);
+      return;
+    }
+
     const res = await createRoom({
       gameId: game.id,
-      hostName: nickname.trim() || 'Host',
+      hostName: nickname.trim() || profile.nickname || 'Host',
       password: usePassword ? roomPassword : '',
       maxPlayers,
       desiredCode: draftRoomCode,
+      avatar: profile.avatar,
+      titleLabel,
       gameConfig: {
         ludoVariant,
         dominoRuleset,
         dominoTarget,
         chessTimeControl,
+        koutchinaMode,
       },
     });
     setActiveRoom(res.room);
@@ -161,11 +230,61 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
   const handleJoinRoom = async (e: React.FormEvent) => {
     e.preventDefault();
     setRoomError('');
+    setCanSpectate(false);
     setRoomBusy(true);
     soundEngine.uiClick();
+    const profile = loadPlayerProfile();
+    const titleLabel = getEquippedTitleLabel(profile);
+    const cleanCode = joinCode.trim().toUpperCase();
+
+    // Check if code belongs to a Tournament first
+    const maybeTournament = await peekTournament(cleanCode);
+    if (maybeTournament) {
+      const tRes = await joinTournament({
+        code: cleanCode,
+        playerName: nickname.trim() || profile.nickname || 'Guest',
+        avatar: profile.avatar,
+        password: joinPassword,
+        expectedGameId: game.id,
+      });
+      setRoomBusy(false);
+      if (tRes.ok === false) {
+        setRoomError(tRes.error);
+        soundEngine.foulBuzz();
+        return;
+      }
+      setActiveTournamentCode(tRes.tournament.code);
+      return;
+    }
+
     const res = await joinRoom({
+      code: cleanCode,
+      playerName: nickname.trim() || profile.nickname || 'Guest',
+      password: joinPassword,
+      expectedGameId: game.id,
+      avatar: profile.avatar,
+      titleLabel,
+    });
+    setRoomBusy(false);
+    if (res.ok === false) {
+      setRoomError(res.error);
+      if (res.error === 'Room Already Full' || res.error === 'Match Already Started') {
+        setCanSpectate(true);
+      }
+      soundEngine.foulBuzz();
+      return;
+    }
+    setActiveRoom(res.room);
+    setLocalSeatIndex(res.seatIndex);
+  };
+
+  const handleSpectateRoom = async () => {
+    setRoomBusy(true);
+    soundEngine.uiClick();
+    const profile = loadPlayerProfile();
+    const res = await joinAsSpectator({
       code: joinCode,
-      playerName: nickname.trim() || 'Guest',
+      playerName: nickname.trim() || profile.nickname || 'Spectator',
       password: joinPassword,
       expectedGameId: game.id,
     });
@@ -175,8 +294,26 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
       soundEngine.foulBuzz();
       return;
     }
-    setActiveRoom(res.room);
-    setLocalSeatIndex(res.seatIndex);
+    const playersArr = Object.values(res.room.players || {}).sort(
+      (a, b) => a.seatIndex - b.seatIndex
+    );
+    const names = playersArr.map((p) => p.name);
+    onLaunch({
+      gameId: res.room.gameId,
+      mode: 'online',
+      difficulty: 'medium',
+      playerCount: res.room.maxPlayers,
+      playerNames: names.length > 0 ? names : ['Player 1', 'Player 2'],
+      ludoVariant: res.room.gameConfig?.ludoVariant || ludoVariant,
+      dominoRuleset: res.room.gameConfig?.dominoRuleset || dominoRuleset,
+      dominoTarget: res.room.gameConfig?.dominoTarget || dominoTarget,
+      chessTimeControl: res.room.gameConfig?.chessTimeControl || chessTimeControl,
+      koutchinaMode: res.room.gameConfig?.koutchinaMode || koutchinaMode,
+      roomCode: res.room.code,
+      localPlayerIndex: 0,
+      isHost: false,
+      isSpectator: true,
+    });
   };
 
   const getInviteDetails = (code: string) => {
@@ -185,12 +322,16 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
         ? `${window.location.origin}${window.location.pathname}`
         : '';
     const inviteUrl = `${baseUrl}?room=${code}`;
-    const pwdNote =
-      usePassword && roomPassword.trim()
-        ? `\nPassword: ${roomPassword.trim()}`
+    const activePwd =
+      activeRoom?.hasPassword && roomPassword.trim()
+        ? roomPassword.trim()
+        : usePassword && roomPassword.trim()
+        ? roomPassword.trim()
         : '';
-    const text = `Join my ${game.title} room on Majlis Royale!\nRoom Code: ${code}${pwdNote}\n${inviteUrl}`;
-    return { inviteUrl, text };
+    const pwdNote = activePwd ? `\nكلمة السر: ${activePwd}` : '';
+    const text = `تعالى العب معايا ${game.arabicSubtitle || game.title}!\nكود الغرفة: ${code}${pwdNote}\nادخل مباشرة من هنا:\n${inviteUrl}`;
+    const whatsappHref = `https://wa.me/?text=${encodeURIComponent(text)}`;
+    return { inviteUrl, text, whatsappHref };
   };
 
   const handleShareInvite = async (code: string) => {
@@ -353,6 +494,56 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                 </div>
               </div>
 
+              {/* Knockout Tournament Toggle ("بطولة 4 / 8 لاعبين") */}
+              <div className="rounded-xl bg-slate-900/75 border border-amber-400/25 px-3.5 py-2.5 space-y-2.5">
+                <label className="flex items-center justify-between cursor-pointer">
+                  <span className="text-xs font-bold text-amber-200 flex items-center gap-1.5">
+                    <Trophy className="w-4 h-4 text-amber-300" />
+                    <span>بطولة (4 / 8 لاعبين)</span>
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={isTournamentMode}
+                    onClick={() => {
+                      soundEngine.uiClick();
+                      setIsTournamentMode((v) => !v);
+                    }}
+                    className={`w-11 h-6 rounded-full transition relative cursor-pointer ${
+                      isTournamentMode ? 'bg-amber-500' : 'bg-slate-700'
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-transform ${
+                        isTournamentMode ? 'left-5.5' : 'left-0.5'
+                      }`}
+                    />
+                  </button>
+                </label>
+
+                {isTournamentMode && (
+                  <div className="grid grid-cols-2 gap-2">
+                    {([4, 8] as const).map((sz) => (
+                      <button
+                        key={sz}
+                        type="button"
+                        onClick={() => {
+                          soundEngine.uiClick();
+                          setTournamentSize(sz);
+                        }}
+                        className={`min-h-[44px] rounded-xl text-xs font-bold border cursor-pointer transition ${
+                          tournamentSize === sz
+                            ? 'bg-amber-500/25 border-amber-400 text-amber-100'
+                            : 'bg-slate-950/70 border-slate-700 text-slate-300'
+                        }`}
+                      >
+                        بطولة {sz} لاعبين
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               {/* Optional Room Password / PIN Toggle */}
               <div className="rounded-xl bg-slate-900/70 border border-slate-800 px-3.5 py-2.5 space-y-2.5">
                 <label className="flex items-center justify-between cursor-pointer">
@@ -506,13 +697,43 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                 </div>
               )}
 
+              {game.id === 'koutchina' && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                    نوع لعبة الكوتشينة
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                    {KOUTCHINA_MODES.map((km) => (
+                      <button
+                        key={km.id}
+                        type="button"
+                        onClick={() => setKoutchinaMode(km.id)}
+                        className={`min-h-[44px] px-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                          koutchinaMode === km.id
+                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                            : 'bg-slate-900/70 border-slate-700/70 text-slate-300'
+                        }`}
+                      >
+                        {km.titleAr}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <button
                 type="submit"
                 disabled={roomBusy}
                 className="w-full min-h-[48px] rounded-xl gold-button text-sm flex items-center justify-center gap-2 cursor-pointer"
               >
                 <ArrowRight className="w-4 h-4" />
-                <span>{roomBusy ? 'Creating Room...' : `Create Room (${draftRoomCode})`}</span>
+                <span>
+                  {roomBusy
+                    ? 'Creating...'
+                    : isTournamentMode
+                    ? `إنشاء بطولة ${tournamentSize} لاعبين (${draftRoomCode})`
+                    : `Create Room (${draftRoomCode})`}
+                </span>
               </button>
             </form>
           ) : (
@@ -533,7 +754,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
 
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1">
-                  6-Character Room Code
+                  6-Character Room / Tournament Code
                 </label>
                 <input
                   type="text"
@@ -560,9 +781,22 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
               </div>
 
               {roomError && (
-                <p className="text-xs font-semibold text-rose-300 bg-rose-500/15 border border-rose-500/35 rounded-xl px-3 py-2">
-                  {roomError}
-                </p>
+                <div className="space-y-2">
+                  <p className="text-xs font-semibold text-rose-300 bg-rose-500/15 border border-rose-500/35 rounded-xl px-3 py-2">
+                    {roomError}
+                  </p>
+                  {canSpectate && (
+                    <button
+                      type="button"
+                      disabled={roomBusy}
+                      onClick={() => void handleSpectateRoom()}
+                      className="w-full min-h-[44px] rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-100 text-xs sm:text-sm font-bold flex items-center justify-center gap-2 cursor-pointer transition"
+                    >
+                      <Eye className="w-4 h-4 text-sky-300" />
+                      <span>دخول كمتفرج</span>
+                    </button>
+                  )}
+                </div>
               )}
 
               <button
@@ -571,7 +805,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                 className="w-full min-h-[48px] rounded-xl gold-button text-sm flex items-center justify-center gap-2 cursor-pointer"
               >
                 <ArrowRight className="w-4 h-4" />
-                <span>{roomBusy ? 'Joining...' : 'Join Room'}</span>
+                <span>{roomBusy ? 'Joining...' : 'Join Room / Tournament'}</span>
               </button>
             </form>
           )}
@@ -581,28 +815,41 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
       {/* Active Waiting Room Lobby */}
       {activeRoom && (
         <div className="space-y-4">
-          <div className="rounded-xl bg-slate-900/90 border border-amber-400/30 p-4 flex items-center justify-between gap-3">
-            <div>
-              <div className="text-xs text-slate-400 flex items-center gap-1.5">
-                <span>Room Code</span>
-                {activeRoom.hasPassword && <Lock className="w-3.5 h-3.5 text-amber-300" />}
+          <div className="rounded-xl bg-slate-900/90 border border-amber-400/30 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs text-slate-400 flex items-center gap-1.5">
+                  <span>Room Code</span>
+                  {activeRoom.hasPassword && <Lock className="w-3.5 h-3.5 text-amber-300" />}
+                </div>
+                <div className="font-mono-tabular text-2xl font-bold tracking-widest text-amber-200 mt-0.5">
+                  {activeRoom.code}
+                </div>
               </div>
-              <div className="font-mono-tabular text-2xl font-bold tracking-widest text-amber-200 mt-0.5">
-                {activeRoom.code}
-              </div>
+              <button
+                type="button"
+                onClick={() => handleShareInvite(activeRoom.code)}
+                className="min-h-[44px] px-3.5 rounded-xl border border-amber-400/40 bg-amber-500/15 text-amber-100 text-xs font-semibold flex items-center gap-1.5 hover:bg-amber-500/25 cursor-pointer"
+              >
+                {copied ? (
+                  <Check className="w-4 h-4 text-emerald-300" />
+                ) : (
+                  <Copy className="w-4 h-4" />
+                )}
+                <span>{copied ? 'Copied!' : 'Copy Code'}</span>
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => handleShareInvite(activeRoom.code)}
-              className="min-h-[44px] px-3.5 rounded-xl border border-amber-400/40 bg-amber-500/15 text-amber-100 text-xs font-semibold flex items-center gap-1.5 hover:bg-amber-500/25 cursor-pointer"
+
+            <a
+              href={getInviteDetails(activeRoom.code).whatsappHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => soundEngine.uiClick()}
+              className="w-full min-h-[44px] px-4 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 shadow-md transition"
             >
-              {copied ? (
-                <Check className="w-4 h-4 text-emerald-300" />
-              ) : (
-                <Copy className="w-4 h-4" />
-              )}
-              <span>{copied ? 'Copied Invite!' : 'Share Invite'}</span>
-            </button>
+              <MessageCircle className="w-4 h-4 shrink-0" />
+              <span>دعوة عبر واتساب</span>
+            </a>
           </div>
 
           <div>
@@ -671,6 +918,19 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
             </div>
           )}
         </div>
+      )}
+      {activeTournamentCode && (
+        <TournamentBracketModal
+          isOpen
+          tournamentCode={activeTournamentCode}
+          gameTitle={game.title}
+          gameCatalog={game}
+          onClose={() => setActiveTournamentCode('')}
+          onLaunchMatch={(cfg) => {
+            setActiveTournamentCode('');
+            onLaunch(cfg);
+          }}
+        />
       )}
     </div>
   );

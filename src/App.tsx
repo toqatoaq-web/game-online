@@ -1,10 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { Settings, Volume2, VolumeX } from 'lucide-react';
+import { Award, Gift, Settings, Trophy, Volume2, VolumeX } from 'lucide-react';
 import { GameCatalogItem, GameLaunchConfig } from './types/game';
 import { soundEngine } from './utils/soundEngine';
 import { isFirebaseConfigured, isFirebaseConnected, peekRoom } from './services/roomService';
+import { peekTournament } from './services/tournamentService';
 import {
   PlayerProfile,
+  getDailyRewardStatus,
+  getEquippedTitleLabel,
   getLevelProgress,
   loadPlayerProfile,
   subscribePlayerProfile,
@@ -14,12 +17,21 @@ import { FirebaseConfigModal } from './components/FirebaseConfigModal';
 import { ModeSelectorModal } from './components/ModeSelectorModal';
 import { MultiplayerModal } from './components/MultiplayerModal';
 import { PlayerProfileModal } from './components/PlayerProfileModal';
+import { LeaderboardModal } from './components/LeaderboardModal';
+import { DailyRewardModal } from './components/DailyRewardModal';
+import { QuestsAndBadgesModal } from './components/QuestsAndBadgesModal';
 import { PoolGame } from './games/pool/PoolGame';
 import { Tawla31Game } from './games/tawla31/Tawla31Game';
-import { TawlaRegularGame } from './games/tawlaRegular/TawlaRegularGame';
+import { KoutchinaGame } from './games/koutchina/KoutchinaGame';
 import { LudoGame } from './games/ludo/LudoGame';
 import { DominoGame } from './games/domino/DominoGame';
 import { ChessGame } from './games/chess/ChessGame';
+
+const KOUTCHINA_COVER_SVG =
+  'data:image/svg+xml;utf8,' +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 380"><defs><radialGradient id="g" cx="50%" cy="45%" r="65%"><stop offset="0%" stop-color="#134E36"/><stop offset="65%" stop-color="#082419"/><stop offset="100%" stop-color="#040E0B"/></radialGradient></defs><rect width="600" height="380" fill="url(#g)"/><g transform="translate(215 65) rotate(-14 60 90)"><rect width="120" height="170" rx="12" fill="#0E1C36" stroke="#D4AF37" stroke-width="4"/><rect x="10" y="10" width="100" height="150" rx="8" fill="none" stroke="#991B1B" stroke-width="2"/><circle cx="60" cy="85" r="24" fill="none" stroke="#D4AF37" stroke-width="2.5"/></g><g transform="translate(245 55)"><rect width="120" height="170" rx="12" fill="#FCFBF7" stroke="#D4AF37" stroke-width="4"/><text x="14" y="34" font-size="22" font-weight="bold" fill="#111827" font-family="serif">A</text><path d="M60 44 C46 64 28 79 28 96 C28 108 37 115 47 115 C52 115 56 112 58 109 C57 116 53 121 48 125 L72 125 C67 121 63 116 62 109 C64 112 68 115 73 115 C83 115 92 108 92 96 C92 79 74 64 60 44 Z" fill="#111827"/></g><g transform="translate(278 65) rotate(14 60 90)"><rect width="120" height="170" rx="12" fill="#DEC074" stroke="#16356B" stroke-width="4"/><text x="14" y="34" font-size="22" font-weight="bold" fill="#9A251B" font-family="serif">K</text><path d="M60 116 C56 112 34 94 34 74 C34 62 43 54 52 54 C57 54 59 58 60 61 C61 58 63 54 68 54 C77 54 86 62 86 74 C86 94 64 112 60 116 Z" fill="#9A251B"/></g></svg>`
+  );
 
 const GAME_CATALOG: GameCatalogItem[] = [
   {
@@ -42,13 +54,13 @@ const GAME_CATALOG: GameCatalogItem[] = [
     accentColor: '#D4AF37',
   },
   {
-    id: 'tawlaRegular',
-    title: 'Egyptian Tawla',
-    arabicSubtitle: 'الطاولة العادية',
-    tagline: 'Authentic El-Ada with bar hitting & Mars',
-    playersLabel: '2 Players · Classic El-Ada',
-    landscapeRecommended: true,
-    coverImage: '/src/assets/images/game_tawla_elada_cover_1797443869517.jpg',
+    id: 'koutchina',
+    title: 'Koutchina',
+    arabicSubtitle: 'كوتشينة · 5 ألعاب',
+    tagline: 'Basra, El-Shayeb, 31, El-Komy & Estimation · 6 Decks',
+    playersLabel: '2–4 Players · 5 Card Games',
+    landscapeRecommended: false,
+    coverImage: KOUTCHINA_COVER_SVG,
     accentColor: '#F59E0B',
   },
   {
@@ -105,11 +117,15 @@ export default function App() {
   const [inviteModal, setInviteModal] = useState<{
     game: GameCatalogItem;
     roomCode: string;
+    tournamentCode?: string;
   } | null>(null);
   const [activeLaunch, setActiveLaunch] = useState<GameLaunchConfig | null>(null);
   const [rematchEpoch, setRematchEpoch] = useState(0);
   const [showFirebaseModal, setShowFirebaseModal] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
+  const [showLeaderboardModal, setShowLeaderboardModal] = useState(false);
+  const [showDailyModal, setShowDailyModal] = useState(false);
+  const [showQuestsModal, setShowQuestsModal] = useState(false);
   const [firebaseReady, setFirebaseReady] = useState(() => isFirebaseConnected());
   const [profile, setProfile] = useState<PlayerProfile>(() => loadPlayerProfile());
   const [muted, setMuted] = useState(() => soundEngine.isMuted());
@@ -118,26 +134,41 @@ export default function App() {
 
   const firebaseConfigured = firebaseReady || isFirebaseConfigured();
   const levelProgress = getLevelProgress(profile.xp);
+  const dailyStatus = getDailyRewardStatus(profile);
+  const equippedTitleLabel = getEquippedTitleLabel(profile);
+  const claimableQuests = profile.dailyQuests.filter(
+    (q) => !q.claimed && q.progress >= q.target
+  ).length;
 
   useEffect(() => {
     const unsub = subscribePlayerProfile((updated) => setProfile(updated));
     return () => unsub();
   }, [firebaseReady]);
 
-  // Auto-detect ?room=CODE invite URL parameter
+  // Auto-detect ?room=CODE or ?tournament=CODE invite URL parameter
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
     const code = params.get('room')?.trim().toUpperCase();
-    if (!code) return;
+    const tournamentCode = params.get('tournament')?.trim().toUpperCase();
+    if (!code && !tournamentCode) return;
 
     let cancelled = false;
-    peekRoom(code).then((room) => {
-      if (cancelled) return;
-      const targetGame =
-        (room ? GAME_CATALOG.find((g) => g.id === room.gameId) : null) || GAME_CATALOG[0];
-      setInviteModal({ game: targetGame, roomCode: code });
-    });
+    if (tournamentCode) {
+      peekTournament(tournamentCode).then((t) => {
+        if (cancelled) return;
+        const targetGame =
+          (t ? GAME_CATALOG.find((g) => g.id === t.gameId) : null) || GAME_CATALOG[0];
+        setInviteModal({ game: targetGame, roomCode: '', tournamentCode });
+      });
+    } else if (code) {
+      peekRoom(code).then((room) => {
+        if (cancelled) return;
+        const targetGame =
+          (room ? GAME_CATALOG.find((g) => g.id === room.gameId) : null) || GAME_CATALOG[0];
+        setInviteModal({ game: targetGame, roomCode: code });
+      });
+    }
 
     return () => {
       cancelled = true;
@@ -167,8 +198,8 @@ export default function App() {
         return <PoolGame key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
       case 'tawla31':
         return <Tawla31Game key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
-      case 'tawlaRegular':
-        return <TawlaRegularGame key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
+      case 'koutchina':
+        return <KoutchinaGame key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
       case 'ludo':
         return <LudoGame key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
       case 'domino':
@@ -225,13 +256,87 @@ export default function App() {
                   {profile.nickname}
                 </span>
               </div>
-              <div className="w-full h-1.5 rounded-full bg-slate-950 overflow-hidden mt-0.5 border border-slate-800">
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-amber-400 to-emerald-400 transition-all duration-300"
-                  style={{ width: `${Math.max(6, levelProgress.progressPct)}%` }}
-                />
-              </div>
+              {equippedTitleLabel ? (
+                <div className="flex items-center justify-between gap-1.5 w-full">
+                  <span className="text-[9px] font-bold text-amber-300 truncate">
+                    {equippedTitleLabel}
+                  </span>
+                  <span className="text-[9px] font-mono-tabular font-bold text-amber-300 shrink-0">
+                    {profile.coins}🪙
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5 w-full mt-0.5">
+                  <div className="flex-1 h-1.5 rounded-full bg-slate-950 overflow-hidden border border-slate-800">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-amber-400 to-emerald-400 transition-all duration-300"
+                      style={{ width: `${Math.max(6, levelProgress.progressPct)}%` }}
+                    />
+                  </div>
+                  <span className="text-[10px] font-mono-tabular font-bold text-amber-300 shrink-0">
+                    {profile.coins}🪙
+                  </span>
+                </div>
+              )}
             </div>
+          </button>
+
+          {/* Daily Quests, Titles & Recent Opponents Button */}
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.uiClick();
+              setShowQuestsModal(true);
+            }}
+            aria-label="المهام اليومية والأوسمة"
+            className={`relative min-h-[44px] min-w-[44px] px-2 sm:px-2.5 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
+              claimableQuests > 0
+                ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-100'
+                : 'border-slate-700/80 bg-slate-900/70 text-amber-200 hover:border-amber-400/45'
+            }`}
+          >
+            <Award className="w-4 h-4 text-amber-300 shrink-0" />
+            <span className="hidden xl:inline">المهام والأوسمة</span>
+            {claimableQuests > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-emerald-500 text-slate-950 text-[10px] font-bold flex items-center justify-center">
+                {claimableQuests}
+              </span>
+            )}
+          </button>
+
+          {/* Daily Streak Gift Button ("مكافأة يومية") */}
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.uiClick();
+              setShowDailyModal(true);
+            }}
+            aria-label="مكافأة يومية"
+            className={`relative min-h-[44px] px-2 sm:px-3 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+              dailyStatus.canClaim
+                ? 'border-amber-400/70 bg-amber-500/20 text-amber-100 shadow-[0_0_12px_rgba(251,191,36,0.25)]'
+                : 'border-slate-700/80 bg-slate-900/70 text-slate-300 hover:border-amber-400/45'
+            }`}
+          >
+            <Gift className="w-4 h-4 text-amber-300 shrink-0" />
+            <span className="hidden lg:inline">مكافأة يومية</span>
+            {dailyStatus.canClaim && (
+              <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-slate-950 animate-pulse" />
+            )}
+          </button>
+
+          {/* Top-20 Global Leaderboard Button ("لوحة المتصدرين") */}
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.uiClick();
+              setShowLeaderboardModal(true);
+            }}
+            aria-label="لوحة المتصدرين"
+            className="min-h-[44px] min-w-[44px] px-2 sm:px-2.5 rounded-xl border border-slate-700/80 bg-slate-900/70 text-amber-200 hover:border-amber-400/45 flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <Trophy className="w-4 h-4 text-amber-300 shrink-0" />
+            <span className="hidden xl:inline text-xs font-semibold">المتصدرين</span>
           </button>
 
           {!firebaseConfigured && (
@@ -365,6 +470,7 @@ export default function App() {
           game={inviteModal.game}
           initialAction="join"
           initialRoomCode={inviteModal.roomCode}
+          initialTournamentCode={inviteModal.tournamentCode}
           initialNickname={profile.nickname}
           onClose={() => setInviteModal(null)}
           onLaunch={(cfg) => {
@@ -385,6 +491,29 @@ export default function App() {
         isOpen={showProfileModal}
         profile={profile}
         onClose={() => setShowProfileModal(false)}
+        onOpenQuestsAndBadges={() => setShowQuestsModal(true)}
+      />
+
+      <QuestsAndBadgesModal
+        isOpen={showQuestsModal}
+        profile={profile}
+        onClose={() => setShowQuestsModal(false)}
+        onQuickChallenge={(gameId) => {
+          const g = GAME_CATALOG.find((item) => item.id === gameId);
+          if (g) setSelectedCatalogGame(g);
+        }}
+      />
+
+      <LeaderboardModal
+        isOpen={showLeaderboardModal}
+        currentPlayerId={profile.playerId}
+        onClose={() => setShowLeaderboardModal(false)}
+      />
+
+      <DailyRewardModal
+        isOpen={showDailyModal}
+        profile={profile}
+        onClose={() => setShowDailyModal(false)}
       />
 
       <OfflineIndicator />

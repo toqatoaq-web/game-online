@@ -1,17 +1,19 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
   Clock,
+  Eye,
+  Mic,
   RotateCcw,
-  Smartphone,
+  RotateCw,
   Smile,
   Trophy,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
-import { GameLaunchConfig, RoomData, RoomPlayer } from '../types/game';
+import { GameId, GameLaunchConfig, RoomData, RoomPlayer } from '../types/game';
 import { soundEngine } from '../utils/soundEngine';
 import {
   getOrCreatePlayerId,
@@ -19,9 +21,32 @@ import {
   resetRoomForRematch,
   sendRoomReaction,
   subscribeToRoom,
+  subscribeToVoicePeers,
   toggleRematchVote,
   touchHeartbeat,
+  VoicePeerState,
 } from '../services/roomService';
+import { recordRecentOpponents } from '../services/playerProfileService';
+import { GameSocialDrawer } from './GameSocialDrawer';
+import { TournamentBracketModal } from './TournamentBracketModal';
+
+const DEFAULT_LANDSCAPE_GAMES = new Set<GameId>(['pool', 'tawla31', 'domino']);
+
+export interface GameShellLandscapeState {
+  landscapeMode: boolean;
+  isCssRotated: boolean;
+  toggleLandscape: () => void;
+}
+
+const GameShellLandscapeContext = createContext<GameShellLandscapeState>({
+  landscapeMode: false,
+  isCssRotated: false,
+  toggleLandscape: () => {},
+});
+
+export function useGameShellLandscape(): GameShellLandscapeState {
+  return useContext(GameShellLandscapeContext);
+}
 
 interface Props {
   title: string;
@@ -50,6 +75,7 @@ function deriveActiveSeat(room: RoomData | null): number {
   if (!gs || typeof gs !== 'object') return 0;
   if (gs.turn === 'w' || gs.turn === 'b') return gs.turn === 'w' ? 0 : 1;
   if (typeof gs.currentSeatIndex === 'number') return gs.currentSeatIndex;
+  if (typeof gs.currentSeat === 'number') return gs.currentSeat;
   if (typeof gs.currentPlayer === 'number') return gs.currentPlayer;
   return 0;
 }
@@ -57,7 +83,6 @@ function deriveActiveSeat(room: RoomData | null): number {
 export const GameShell: React.FC<Props> = ({
   title,
   config,
-  landscapeRecommended,
   statusBanner,
   onExit,
   onRestart,
@@ -71,30 +96,149 @@ export const GameShell: React.FC<Props> = ({
   const [pingMs, setPingMs] = useState<number>(24);
   const [turnSecLeft, setTurnSecLeft] = useState<number>(TURN_DURATION_SEC);
   const [rematchDismissed, setRematchDismissed] = useState(false);
-  const [dismissRotateHint, setDismissRotateHint] = useState(false);
-  const [isPortraitMobile, setIsPortraitMobile] = useState(false);
+  const [landscapeMode, setLandscapeMode] = useState<boolean>(() =>
+    DEFAULT_LANDSCAPE_GAMES.has(config.gameId)
+  );
+  const [isPortraitViewport, setIsPortraitViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerHeight > window.innerWidth : false
+  );
   const [latestBubble, setLatestBubble] = useState<{
     id: string;
     sender: string;
     emoji: string;
   } | null>(null);
+  const [voicePeers, setVoicePeers] = useState<Record<string, VoicePeerState>>({});
+  const [showTournamentBracket, setShowTournamentBracket] = useState(false);
 
   const rematchEpochRef = useRef<number>(0);
   const rematchTriggeredRef = useRef<boolean>(false);
+  const prevTurnKeyRef = useRef<string | null>(null);
+  const recordedOpponentsRef = useRef<boolean>(false);
+
+  const isCssRotated = landscapeMode && isPortraitViewport;
+
+  // Auto Screen Wake Lock while inside any game, released automatically on Lobby exit
+  useEffect(() => {
+    let sentinel: { release: () => Promise<void> } | null = null;
+    let disposed = false;
+
+    const acquireWakeLock = async () => {
+      try {
+        const nav = navigator as unknown as {
+          wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+        };
+        if (nav.wakeLock && !disposed) {
+          sentinel = await nav.wakeLock.request('screen');
+        }
+      } catch {
+        // Wake Lock unsupported or denied cleanly
+      }
+    };
+
+    void acquireWakeLock();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void acquireWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      try {
+        sentinel?.release().catch(() => {});
+      } catch {
+        // ignore release error
+      }
+    };
+  }, []);
+
+  // Dual-Layer Landscape Orientation Engine + Automatic Portrait Restoration on Exit/Unmount
+  useEffect(() => {
+    const checkViewport = () => {
+      setIsPortraitViewport(window.innerHeight > window.innerWidth);
+    };
+    checkViewport();
+
+    const ro = new ResizeObserver(checkViewport);
+    ro.observe(document.documentElement);
+    window.addEventListener('resize', checkViewport);
+    window.addEventListener('orientationchange', checkViewport);
+
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', checkViewport);
+      window.removeEventListener('orientationchange', checkViewport);
+    };
+  }, []);
 
   useEffect(() => {
-    if (!landscapeRecommended) return;
-    const check = () => {
-      setIsPortraitMobile(window.innerWidth < 720 && window.innerHeight > window.innerWidth);
-    };
-    check();
-    window.addEventListener('resize', check);
-    window.addEventListener('orientationchange', check);
+    const orient = (
+      screen as unknown as {
+        orientation?: {
+          lock?: (mode: string) => Promise<void>;
+          unlock?: () => void;
+        };
+      }
+    ).orientation;
+
+    if (landscapeMode) {
+      try {
+        orient?.lock?.('landscape')?.catch?.(() => {});
+      } catch {
+        // Fallback CSS rotation handles portrait-locked mobile browsers seamlessly
+      }
+    } else {
+      try {
+        orient?.unlock?.();
+        if (document.fullscreenElement && document.exitFullscreen) {
+          document.exitFullscreen().catch(() => {});
+        }
+      } catch {
+        // ignore unlock errors
+      }
+    }
+
     return () => {
-      window.removeEventListener('resize', check);
-      window.removeEventListener('orientationchange', check);
+      try {
+        orient?.unlock?.();
+        if (document.fullscreenElement && document.exitFullscreen) {
+          document.exitFullscreen().catch(() => {});
+        }
+      } catch {
+        // ignore cleanup errors
+      }
     };
-  }, [landscapeRecommended]);
+  }, [landscapeMode]);
+
+  const toggleLandscape = useCallback(() => {
+    soundEngine.uiClick();
+    setLandscapeMode((prev) => {
+      const next = !prev;
+      if (next) {
+        try {
+          const docEl = document.documentElement;
+          if (
+            document.fullscreenEnabled &&
+            !document.fullscreenElement &&
+            docEl.requestFullscreen
+          ) {
+            docEl.requestFullscreen().catch(() => {});
+          }
+          const orient = (
+            screen as unknown as {
+              orientation?: { lock?: (mode: string) => Promise<void> };
+            }
+          ).orientation;
+          orient?.lock?.('landscape')?.catch?.(() => {});
+        } catch {
+          // CSS rotation fallback handles it
+        }
+      }
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     if (config.mode !== 'online' || !config.roomCode) return;
@@ -127,18 +271,35 @@ export const GameShell: React.FC<Props> = ({
       }
     });
 
+    const unsubVoice = subscribeToVoicePeers(roomCode, (peers) => {
+      setVoicePeers(peers);
+    });
+
     const sendBeat = async () => {
+      if (config.isSpectator) return;
       const rtt = await touchHeartbeat(roomCode);
       setPingMs(rtt);
     };
-    sendBeat();
+    void sendBeat();
     const hb = setInterval(sendBeat, 7000);
 
     return () => {
       unsub();
+      unsubVoice();
       clearInterval(hb);
     };
-  }, [config.mode, config.roomCode, onOnlineRematch]);
+  }, [config.mode, config.roomCode, config.isSpectator, onOnlineRematch]);
+
+  // Record Recent Opponents locally in online non-spectator matches
+  useEffect(() => {
+    if (config.mode !== 'online' || config.isSpectator || !room || recordedOpponentsRef.current) return;
+    const myId = getOrCreatePlayerId();
+    const others = Object.values(room.players || {}).filter((p) => p.id !== myId);
+    if (others.length > 0) {
+      recordedOpponentsRef.current = true;
+      recordRecentOpponents(config.gameId, others);
+    }
+  }, [config.mode, config.isSpectator, config.gameId, room]);
 
   // Live Turn Countdown Timer
   useEffect(() => {
@@ -169,6 +330,35 @@ export const GameShell: React.FC<Props> = ({
     const timer = setTimeout(() => setLatestBubble(null), 3200);
     return () => clearTimeout(timer);
   }, [latestBubble]);
+
+  // Turn Notification Haptics when it becomes local player's turn in an online match
+  useEffect(() => {
+    if (config.mode !== 'online' || !room || room.status !== 'playing') {
+      prevTurnKeyRef.current = null;
+      return;
+    }
+    const mySeat = config.localPlayerIndex ?? 0;
+    const curSeat = deriveActiveSeat(room);
+    const curTurnTs = room.turnTimestamp ?? room.turnStartedAt ?? 0;
+    const turnKey = `${curSeat}:${curTurnTs}`;
+
+    if (prevTurnKeyRef.current === null) {
+      prevTurnKeyRef.current = turnKey;
+      return;
+    }
+    if (prevTurnKeyRef.current !== turnKey) {
+      prevTurnKeyRef.current = turnKey;
+      if (curSeat === mySeat) {
+        try {
+          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            navigator.vibrate([40, 30, 40]);
+          }
+        } catch {
+          // ignore vibrate unsupported
+        }
+      }
+    }
+  }, [config.mode, config.localPlayerIndex, room]);
 
   const handleToggleMute = () => {
     const next = soundEngine.toggleMute();
@@ -206,275 +396,361 @@ export const GameShell: React.FC<Props> = ({
       : 'bg-rose-500 shadow-[0_0_8px_#F43F5E]';
 
   return (
-    <div className="w-screen h-[100dvh] safe-area-shell flex flex-col overflow-hidden bg-[#0B1120] select-none relative">
-      {/* Compact Game Top Bar (<= 48px) */}
-      <header className="h-12 shrink-0 px-2 sm:px-4 flex items-center justify-between gap-2 border-b border-amber-400/15 bg-slate-950/75 backdrop-blur-md z-20">
-        <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
-          <button
-            type="button"
-            onClick={() => {
-              soundEngine.uiClick();
-              onExit();
-            }}
-            aria-label="Back to Lobby"
-            className="min-h-[44px] min-w-[44px] px-2 flex items-center justify-center gap-1 rounded-xl text-slate-300 hover:text-amber-200 hover:bg-white/5 cursor-pointer shrink-0"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            <span className="hidden sm:inline text-xs font-semibold">Lobby</span>
-          </button>
-
-          <h1 className="font-display text-sm sm:text-base font-bold text-amber-100 truncate">
-            {title}
-          </h1>
-
-          {config.mode === 'online' && config.roomCode && (
-            <div className="flex items-center gap-1.5 shrink-0">
-              <span className={`w-2 h-2 rounded-full ${pingColor}`} title={`Ping ${pingMs}ms`} />
-              <span className="hidden sm:inline text-[11px] font-mono-tabular text-slate-300">
-                {config.roomCode}
-              </span>
-              <span className="hidden md:inline text-[10px] font-mono-tabular text-slate-400">
-                {pingMs}ms
-              </span>
-            </div>
-          )}
-        </div>
-
-        {statusBanner && (
-          <div className="hidden lg:block text-xs font-medium text-amber-200/90 truncate max-w-xs">
-            {statusBanner}
-          </div>
-        )}
-
-        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-          {headerRightExtra}
-
-          {config.mode === 'online' && (
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setShowEmojiPicker((s) => !s)}
-                aria-label="Quick Reaction"
-                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-amber-200 hover:bg-white/5 cursor-pointer"
-              >
-                <Smile className="w-4 h-4" />
-              </button>
-              {showEmojiPicker && (
-                <div className="absolute right-0 top-12 z-40 glass-panel rounded-xl p-1.5 flex items-center gap-1">
-                  {REACTION_EMOJIS.map((em) => (
-                    <button
-                      key={em}
-                      type="button"
-                      onClick={() => handleSendReaction(em)}
-                      className="min-h-[44px] min-w-[44px] px-1.5 rounded-lg hover:bg-white/10 text-sm font-semibold cursor-pointer"
-                    >
-                      {em}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          {config.mode !== 'online' && (
+    <GameShellLandscapeContext.Provider
+      value={{ landscapeMode, isCssRotated, toggleLandscape }}
+    >
+      <div
+        className={
+          isCssRotated
+            ? 'flex flex-col overflow-hidden bg-[#0B1120] select-none'
+            : 'w-screen h-[100dvh] safe-area-shell flex flex-col overflow-hidden bg-[#0B1120] select-none relative'
+        }
+        style={
+          isCssRotated
+            ? {
+                position: 'fixed',
+                top: '50%',
+                left: '50%',
+                width: '100dvh',
+                height: '100dvw',
+                transform: 'translate(-50%, -50%) rotate(90deg)',
+                transformOrigin: 'center center',
+                zIndex: 35,
+                paddingTop: 'env(safe-area-inset-left)',
+                paddingBottom: 'env(safe-area-inset-right)',
+                paddingLeft: 'env(safe-area-inset-bottom)',
+                paddingRight: 'env(safe-area-inset-top)',
+              }
+            : undefined
+        }
+      >
+        {/* Compact Game Top Bar (<= 48px) */}
+        <header
+          className={`${
+            isCssRotated ? 'h-10 px-2' : 'h-12 px-2 sm:px-4'
+          } shrink-0 flex items-center justify-between gap-1.5 sm:gap-2 border-b border-amber-400/15 bg-slate-950/75 backdrop-blur-md z-20`}
+        >
+          <div className="flex items-center gap-1 sm:gap-2 min-w-0">
             <button
               type="button"
               onClick={() => {
                 soundEngine.uiClick();
-                onRestart();
+                setLandscapeMode(false);
+                onExit();
               }}
-              aria-label="Restart Game"
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-amber-200 hover:bg-white/5 cursor-pointer"
+              aria-label="Back to Lobby"
+              className="min-h-[44px] min-w-[44px] px-1.5 sm:px-2 flex items-center justify-center gap-1 rounded-xl text-slate-300 hover:text-amber-200 hover:bg-white/5 cursor-pointer shrink-0"
             >
-              <RotateCcw className="w-4 h-4" />
+              <ArrowLeft className="w-4 h-4" />
+              <span className="hidden sm:inline text-xs font-semibold">Lobby</span>
             </button>
+
+            <h1 className="font-display text-xs sm:text-base font-bold text-amber-100 truncate">
+              {title}
+            </h1>
+
+            {config.mode === 'online' && config.roomCode && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span className={`w-2 h-2 rounded-full ${pingColor}`} title={`Ping ${pingMs}ms`} />
+                <span className="hidden sm:inline text-[11px] font-mono-tabular text-slate-300">
+                  {config.roomCode}
+                </span>
+                <span className="hidden md:inline text-[10px] font-mono-tabular text-slate-400">
+                  {pingMs}ms
+                </span>
+              </div>
+            )}
+          </div>
+
+          {statusBanner && (
+            <div className="hidden lg:block text-xs font-medium text-amber-200/90 truncate max-w-xs">
+              {statusBanner}
+            </div>
           )}
 
-          <button
-            type="button"
-            onClick={handleToggleMute}
-            aria-label={muted ? 'Unmute Sound' : 'Mute Sound'}
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-amber-200 hover:bg-white/5 cursor-pointer"
-          >
-            {muted ? (
-              <VolumeX className="w-4 h-4 text-rose-400" />
-            ) : (
-              <Volume2 className="w-4 h-4 text-emerald-300" />
-            )}
-          </button>
-        </div>
-      </header>
+          <div className="flex items-center gap-1 shrink-0">
+            {headerRightExtra}
 
-      {/* Compact In-Game Online Multiplayer HUD (Avatars · Turn Ring · Countdown · Connection) */}
-      {config.mode === 'online' && room && (
-        <div className="shrink-0 px-2 sm:px-4 py-1 border-b border-amber-400/10 bg-slate-900/75 flex items-center justify-between gap-2 z-10 overflow-hidden">
-          <div className="flex items-center gap-2 sm:gap-3 min-w-0 overflow-x-auto custom-scroll">
-            {onlinePlayers.map((p) => {
-              const isTurn = room.status === 'playing' && p.seatIndex === activeSeat;
-              const tone = AVATAR_TONES[p.seatIndex % AVATAR_TONES.length];
-              const disconnectedTooLong =
-                !p.connected &&
-                p.disconnectedAt &&
-                Date.now() - p.disconnectedAt > RECONNECT_GRACE_MS;
-
-              return (
-                <div
-                  key={p.id}
-                  className={`flex items-center gap-1.5 shrink-0 pr-1.5 rounded-full transition ${
-                    isTurn ? 'opacity-100' : 'opacity-65'
-                  }`}
-                >
-                  <div className="relative">
-                    <div
-                      className={`w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-gradient-to-br ${tone} flex items-center justify-center text-[11px] font-bold ${
-                        isTurn
-                          ? 'ring-2 ring-amber-400 ring-offset-1 ring-offset-slate-950 shadow-[0_0_10px_rgba(251,191,36,0.75)]'
-                          : 'border border-white/25'
-                      }`}
-                    >
-                      {(p.name || 'P')[0].toUpperCase()}
-                    </div>
-                    <span
-                      className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border border-slate-950 ${
-                        p.connected
-                          ? 'bg-emerald-400'
-                          : disconnectedTooLong
-                          ? 'bg-rose-500'
-                          : 'bg-amber-400 animate-pulse'
-                      }`}
-                    />
-                  </div>
-                  <span className="text-[11px] sm:text-xs font-semibold text-slate-100 max-w-[78px] truncate">
-                    {p.name}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {room.status === 'playing' && (
-              <div
-                className={`px-2 py-0.5 rounded-lg font-mono-tabular text-[11px] font-bold flex items-center gap-1 border ${
-                  turnSecLeft <= 10
-                    ? 'bg-rose-500/20 border-rose-400/60 text-rose-200 animate-pulse'
-                    : 'bg-slate-950/80 border-amber-400/25 text-amber-200'
-                }`}
-              >
-                <Clock className="w-3 h-3" />
-                <span>{turnSecLeft}s</span>
+            {config.isSpectator && (
+              <div className="min-h-[36px] px-2 sm:px-2.5 rounded-xl bg-sky-500/20 border border-sky-400/50 text-sky-200 text-[11px] sm:text-xs font-bold flex items-center gap-1 whitespace-nowrap">
+                <Eye className="w-3.5 h-3.5 shrink-0" />
+                <span>وضع المشاهدة</span>
               </div>
             )}
-            {room.status === 'finished' && rematchDismissed && (
-              <button
-                type="button"
-                onClick={() => setRematchDismissed(false)}
-                className="px-2.5 py-1 rounded-lg gold-button text-[11px] cursor-pointer"
-              >
-                Rematch ({rematchVotes}/{onlinePlayers.length})
-              </button>
-            )}
-          </div>
-        </div>
-      )}
 
-      {/* Dismissible Landscape Recommendation Pill for Pool & Tawla on portrait mobile */}
-      {landscapeRecommended && isPortraitMobile && !dismissRotateHint && (
-        <div className="shrink-0 px-2 pt-1 flex justify-center z-10">
-          <div className="rounded-full bg-amber-500/15 border border-amber-400/35 pl-3 pr-1 min-h-[36px] flex items-center gap-2 text-[11px] text-amber-100 shadow-md">
-            <Smartphone className="w-3.5 h-3.5 rotate-90 text-amber-300 shrink-0" />
-            <span>Rotate to landscape for a wider table view</span>
-            <button
-              type="button"
-              onClick={() => setDismissRotateHint(true)}
-              aria-label="Dismiss landscape hint"
-              className="min-h-[44px] min-w-[44px] -my-2 -mr-1 flex items-center justify-center rounded-full text-amber-200 hover:text-white cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Floating Reaction Bubble */}
-      {latestBubble && (
-        <div className="pointer-events-none fixed top-24 right-3 z-40 glass-panel rounded-xl px-3 py-1.5 text-xs flex items-center gap-2 animate-bounce">
-          <span className="text-slate-300 font-medium">{latestBubble.sender}:</span>
-          <span className="text-base">{latestBubble.emoji}</span>
-        </div>
-      )}
-
-      {/* Rematch Voting Modal at Match End */}
-      {config.mode === 'online' && config.roomCode && room?.status === 'finished' && !rematchDismissed && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-          <div className="glass-panel rounded-2xl w-full max-w-sm p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Trophy className="w-5 h-5 text-amber-300" />
-                <h3 className="font-display text-lg font-bold text-amber-100">
-                  Match Complete · Rematch?
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setRematchDismissed(true)}
-                aria-label="Inspect Board"
-                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/5 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="space-y-2">
-              {onlinePlayers.map((p) => (
-                <div
-                  key={p.id}
-                  className="flex items-center justify-between rounded-xl bg-slate-900/80 border border-slate-800 px-3 py-2 text-xs"
-                >
-                  <span className="font-semibold text-slate-100 truncate">{p.name}</span>
-                  <span
-                    className={`flex items-center gap-1 font-semibold ${
-                      p.wantsRematch ? 'text-emerald-300' : 'text-slate-400'
-                    }`}
-                  >
-                    {p.wantsRematch && <CheckCircle2 className="w-3.5 h-3.5" />}
-                    <span>{p.wantsRematch ? 'Ready' : 'Waiting...'}</span>
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            <div className="text-center text-xs text-slate-400 font-mono-tabular">
-              Votes: {rematchVotes} / {onlinePlayers.length}
-            </div>
-
-            <div className="flex gap-2.5">
-              <button
-                type="button"
-                onClick={onExit}
-                className="flex-1 min-h-[44px] rounded-xl border border-slate-700 text-sm font-semibold text-slate-200 hover:bg-white/5 cursor-pointer"
-              >
-                Lobby
-              </button>
+            {config.tournamentCode && (
               <button
                 type="button"
                 onClick={() => {
                   soundEngine.uiClick();
-                  if (config.roomCode) toggleRematchVote(config.roomCode, !me?.wantsRematch);
+                  setShowTournamentBracket(true);
                 }}
-                className="flex-1 min-h-[44px] rounded-xl gold-button text-sm cursor-pointer"
+                className="min-h-[44px] px-2 sm:px-2.5 rounded-xl bg-amber-500/20 border border-amber-400/55 text-amber-200 text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
-                {me?.wantsRematch ? 'Cancel Vote' : 'Vote Rematch'}
+                <Trophy className="w-3.5 h-3.5 shrink-0" />
+                <span>البطولة</span>
               </button>
+            )}
+
+            {/* Prominent Landscape Rotation Toggle ("لعب بالعرض") */}
+            <button
+              type="button"
+              onClick={toggleLandscape}
+              aria-label="لعب بالعرض"
+              aria-pressed={landscapeMode}
+              className={`min-h-[44px] px-2 sm:px-2.5 rounded-xl text-xs font-bold border flex items-center gap-1 cursor-pointer transition whitespace-nowrap ${
+                landscapeMode
+                  ? 'bg-amber-500/20 border-amber-400/55 text-amber-200'
+                  : 'bg-slate-900/70 border-slate-700/70 text-slate-200 hover:border-amber-400/40'
+              }`}
+            >
+              <RotateCw className="w-3.5 h-3.5 shrink-0" />
+              <span>لعب بالعرض</span>
+            </button>
+
+            {config.mode === 'online' && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowEmojiPicker((s) => !s)}
+                  aria-label="Quick Reaction"
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-amber-200 hover:bg-white/5 cursor-pointer"
+                >
+                  <Smile className="w-4 h-4" />
+                </button>
+                {showEmojiPicker && (
+                  <div className="absolute right-0 top-12 z-40 glass-panel rounded-xl p-1.5 flex items-center gap-1">
+                    {REACTION_EMOJIS.map((em) => (
+                      <button
+                        key={em}
+                        type="button"
+                        onClick={() => handleSendReaction(em)}
+                        className="min-h-[44px] min-w-[44px] px-1.5 rounded-lg hover:bg-white/10 text-sm font-semibold cursor-pointer"
+                      >
+                        {em}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {config.mode !== 'online' && (
+              <button
+                type="button"
+                onClick={() => {
+                  soundEngine.uiClick();
+                  onRestart();
+                }}
+                aria-label="Restart Game"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-amber-200 hover:bg-white/5 cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={handleToggleMute}
+              aria-label={muted ? 'Unmute Sound' : 'Mute Sound'}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-amber-200 hover:bg-white/5 cursor-pointer"
+            >
+              {muted ? (
+                <VolumeX className="w-4 h-4 text-rose-400" />
+              ) : (
+                <Volume2 className="w-4 h-4 text-emerald-300" />
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* Compact In-Game Online Multiplayer HUD (Avatars · Turn Ring · Countdown · Connection) */}
+        {config.mode === 'online' && room && (
+          <div className="shrink-0 px-2 sm:px-4 py-1 border-b border-amber-400/10 bg-slate-900/75 flex items-center justify-between gap-2 z-10 overflow-hidden">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0 overflow-x-auto custom-scroll">
+              {onlinePlayers.map((p) => {
+                const isTurn = room.status === 'playing' && p.seatIndex === activeSeat;
+                const tone = AVATAR_TONES[p.seatIndex % AVATAR_TONES.length];
+                const voiceState = voicePeers[p.id];
+                const isSpeaking = Boolean(voiceState?.speaking);
+                const hasMic = Boolean(voiceState?.micActive);
+                const disconnectedTooLong =
+                  !p.connected &&
+                  p.disconnectedAt &&
+                  Date.now() - p.disconnectedAt > RECONNECT_GRACE_MS;
+
+                return (
+                  <div
+                    key={p.id}
+                    className={`flex items-center gap-1.5 shrink-0 pr-1.5 rounded-full transition ${
+                      isTurn || isSpeaking ? 'opacity-100' : 'opacity-70'
+                    }`}
+                  >
+                    <div className="relative">
+                      <div
+                        className={`w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-gradient-to-br ${tone} flex items-center justify-center text-[11px] font-bold transition-shadow ${
+                          isSpeaking
+                            ? 'ring-2 ring-emerald-400 ring-offset-1 ring-offset-slate-950 shadow-[0_0_12px_rgba(52,211,153,0.9)]'
+                            : isTurn
+                            ? 'ring-2 ring-amber-400 ring-offset-1 ring-offset-slate-950 shadow-[0_0_10px_rgba(251,191,36,0.75)]'
+                            : 'border border-white/25'
+                        }`}
+                      >
+                        {p.avatar || (p.name || 'P')[0].toUpperCase()}
+                      </div>
+                      {hasMic && (
+                        <span className="absolute -top-1 -left-1 w-3 h-3 rounded-full bg-emerald-500 border border-slate-950 flex items-center justify-center">
+                          <Mic className="w-2 h-2 text-slate-950" />
+                        </span>
+                      )}
+                      <span
+                        className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border border-slate-950 ${
+                          p.connected
+                            ? 'bg-emerald-400'
+                            : disconnectedTooLong
+                            ? 'bg-rose-500'
+                            : 'bg-amber-400 animate-pulse'
+                        }`}
+                      />
+                    </div>
+                    <div className="flex flex-col min-w-0 leading-tight">
+                      <span className="text-[11px] sm:text-xs font-semibold text-slate-100 max-w-[82px] truncate">
+                        {p.name}
+                      </span>
+                      {p.titleLabel && (
+                        <span className="text-[9px] font-bold text-amber-300/90 max-w-[82px] truncate">
+                          {p.titleLabel}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {room.status === 'playing' && (
+                <div
+                  className={`px-2 py-0.5 rounded-lg font-mono-tabular text-[11px] font-bold flex items-center gap-1 border ${
+                    turnSecLeft <= 10
+                      ? 'bg-rose-500/20 border-rose-400/60 text-rose-200 animate-pulse'
+                      : 'bg-slate-950/80 border-amber-400/25 text-amber-200'
+                  }`}
+                >
+                  <Clock className="w-3 h-3" />
+                  <span>{turnSecLeft}s</span>
+                </div>
+              )}
+              {room.status === 'finished' && rematchDismissed && !config.isSpectator && (
+                <button
+                  type="button"
+                  onClick={() => setRematchDismissed(false)}
+                  className="px-2.5 py-1 rounded-lg gold-button text-[11px] cursor-pointer"
+                >
+                  Rematch ({rematchVotes}/{onlinePlayers.length})
+                </button>
+              )}
             </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Main Game Viewport */}
-      <main className="flex-1 min-h-0 w-full relative overflow-hidden flex flex-col">
-        {children}
-      </main>
-    </div>
+        {/* Floating Reaction Bubble */}
+        {latestBubble && (
+          <div className="pointer-events-none fixed top-24 right-3 z-40 glass-panel rounded-xl px-3 py-1.5 text-xs flex items-center gap-2 animate-bounce">
+            <span className="text-slate-300 font-medium">{latestBubble.sender}:</span>
+            <span className="text-base">{latestBubble.emoji}</span>
+          </div>
+        )}
+
+        {/* Left-Side Floating Live Chat, 20 Emojis & 5 Shared Voice Taunts + WebRTC Mic */}
+        <GameSocialDrawer config={config} />
+
+        {/* Live Tournament Bracket Modal (when playing inside a tournament match) */}
+        {config.tournamentCode && (
+          <TournamentBracketModal
+            isOpen={showTournamentBracket}
+            tournamentCode={config.tournamentCode}
+            gameTitle={title}
+            onClose={() => setShowTournamentBracket(false)}
+          />
+        )}
+
+        {/* Rematch Voting Modal at Match End (hidden for spectators) */}
+        {config.mode === 'online' &&
+          config.roomCode &&
+          !config.isSpectator &&
+          room?.status === 'finished' &&
+          !rematchDismissed && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+            <div className="glass-panel rounded-2xl w-full max-w-sm p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Trophy className="w-5 h-5 text-amber-300" />
+                  <h3 className="font-display text-lg font-bold text-amber-100">
+                    Match Complete · Rematch?
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRematchDismissed(true)}
+                  aria-label="Inspect Board"
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/5 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                {onlinePlayers.map((p) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between rounded-xl bg-slate-900/80 border border-slate-800 px-3 py-2 text-xs"
+                  >
+                    <span className="font-semibold text-slate-100 truncate">{p.name}</span>
+                    <span
+                      className={`flex items-center gap-1 font-semibold ${
+                        p.wantsRematch ? 'text-emerald-300' : 'text-slate-400'
+                      }`}
+                    >
+                      {p.wantsRematch && <CheckCircle2 className="w-3.5 h-3.5" />}
+                      <span>{p.wantsRematch ? 'Ready' : 'Waiting...'}</span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              <div className="text-center text-xs text-slate-400 font-mono-tabular">
+                Votes: {rematchVotes} / {onlinePlayers.length}
+              </div>
+
+              <div className="flex gap-2.5">
+                <button
+                  type="button"
+                  onClick={onExit}
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-700 text-sm font-semibold text-slate-200 hover:bg-white/5 cursor-pointer"
+                >
+                  Lobby
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundEngine.uiClick();
+                    if (config.roomCode) toggleRematchVote(config.roomCode, !me?.wantsRematch);
+                  }}
+                  className="flex-1 min-h-[44px] rounded-xl gold-button text-sm cursor-pointer"
+                >
+                  {me?.wantsRematch ? 'Cancel Vote' : 'Vote Rematch'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Main Game Viewport */}
+        <main className="flex-1 min-h-0 w-full relative overflow-hidden flex flex-col">
+          {children}
+        </main>
+      </div>
+    </GameShellLandscapeContext.Provider>
   );
 };

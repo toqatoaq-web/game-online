@@ -7,6 +7,10 @@ import {
   update,
   onValue,
   onDisconnect,
+  push,
+  query,
+  orderByChild,
+  limitToLast,
   Database,
   Unsubscribe,
 } from 'firebase/database';
@@ -17,6 +21,8 @@ import {
   RoomMeta,
   RoomPlayer,
   RoomReaction,
+  RoomSocialEvent,
+  VoiceTauntId,
 } from '../types/game';
 
 export interface FirebaseUserConfig {
@@ -31,6 +37,7 @@ export interface FirebaseUserConfig {
 }
 
 export const RECONNECT_GRACE_MS = 45_000;
+export const STALE_ROOM_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours (10,800,000 ms)
 
 const FIREBASE_CFG_KEY = 'majlis_firebase_config_v1';
 const LOCAL_ROOMS_KEY = 'majlis_local_rooms_v1';
@@ -246,13 +253,14 @@ export function generateRoomCode(): string {
   return code;
 }
 
-function hashPassword(pwd: string): string {
+export function hashRoomPassword(pwd: string): string {
   let hash = 5381;
   for (let i = 0; i < pwd.length; i++) {
     hash = (hash * 33) ^ pwd.charCodeAt(i);
   }
   return (hash >>> 0).toString(16);
 }
+const hashPassword = hashRoomPassword;
 
 interface RawRtdbRoom<TState = unknown> {
   meta?: RoomMeta;
@@ -261,6 +269,7 @@ interface RawRtdbRoom<TState = unknown> {
   turnTimestamp?: number;
   lastAction?: string;
   chatReactions?: RoomReaction[] | Record<string, RoomReaction>;
+  socialEvents?: RoomSocialEvent[] | Record<string, RoomSocialEvent>;
   // Legacy flat fields fallback
   code?: string;
   gameId?: GameId;
@@ -278,6 +287,12 @@ interface RawRtdbRoom<TState = unknown> {
 }
 
 function toReactionArray(val: RoomReaction[] | Record<string, RoomReaction> | undefined): RoomReaction[] {
+  if (!val) return [];
+  if (Array.isArray(val)) return val.filter(Boolean);
+  return Object.values(val).filter(Boolean).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+function toSocialArray(val: RoomSocialEvent[] | Record<string, RoomSocialEvent> | undefined): RoomSocialEvent[] {
   if (!val) return [];
   if (Array.isArray(val)) return val.filter(Boolean);
   return Object.values(val).filter(Boolean).sort((a, b) => a.timestamp - b.timestamp);
@@ -303,6 +318,7 @@ function normalizeRoomData<TState = unknown>(
   };
 
   const reactions = toReactionArray(raw.chatReactions ?? raw.reactions);
+  const socialEvents = toSocialArray(raw.socialEvents);
   const turnTs = raw.turnTimestamp ?? raw.turnStartedAt ?? meta.updatedAt;
 
   return {
@@ -322,6 +338,7 @@ function normalizeRoomData<TState = unknown>(
     lastAction: raw.lastAction || '',
     reactions,
     chatReactions: reactions,
+    socialEvents,
     rematchCount: meta.rematchCount || 0,
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,
@@ -350,6 +367,7 @@ function toRtdbPayload<TState>(room: RoomData<TState>): RawRtdbRoom<TState> {
     turnTimestamp: room.turnTimestamp ?? room.turnStartedAt,
     lastAction: room.lastAction || '',
     chatReactions: room.chatReactions ?? room.reactions ?? [],
+    ...(room.socialEvents && room.socialEvents.length > 0 ? { socialEvents: room.socialEvents } : {}),
   };
 }
 
@@ -372,10 +390,11 @@ function readLocalRooms(): Record<string, RoomData> {
 
 function writeLocalRooms(rooms: Record<string, RoomData>): void {
   try {
-    const cutoff = Date.now() - 12 * 60 * 60 * 1000;
+    const cutoff = Date.now() - STALE_ROOM_TTL_MS;
     const pruned: Record<string, RawRtdbRoom> = {};
     for (const [k, v] of Object.entries(rooms)) {
-      if ((v.updatedAt || v.createdAt) > cutoff) {
+      const lastActivity = v.updatedAt || v.turnTimestamp || v.createdAt || 0;
+      if (lastActivity > cutoff) {
         pruned[k] = toRtdbPayload(v);
       }
     }
@@ -384,6 +403,78 @@ function writeLocalRooms(rooms: Record<string, RoomData>): void {
     // ignore storage quota errors
   }
 }
+
+let lastCleanupRunAt = 0;
+
+/**
+ * Deletes any rooms whose createdAt / updatedAt / lastActivity is older than 3 hours (10,800,000 ms)
+ * to keep Firebase Realtime Database lean and protect quota.
+ */
+export async function cleanupExpiredRooms(force = false): Promise<number> {
+  const now = Date.now();
+  if (!force && now - lastCleanupRunAt < 30_000) return 0;
+  lastCleanupRunAt = now;
+  const cutoff = now - STALE_ROOM_TTL_MS;
+
+  // Clean local fallback rooms
+  try {
+    const local = readLocalRooms();
+    let localRemoved = 0;
+    for (const [code, room] of Object.entries(local)) {
+      const ts = room.updatedAt || room.turnTimestamp || room.createdAt || 0;
+      if (ts < cutoff) {
+        delete local[code];
+        localRemoved++;
+      }
+    }
+    if (localRemoved > 0) {
+      writeLocalRooms(local);
+    }
+  } catch {
+    // ignore local cleanup errors
+  }
+
+  if (!isFirebaseConnected() || !firebaseDb) return 0;
+
+  try {
+    const db = firebaseDb;
+    const snap = await get(ref(db, 'rooms'));
+    if (!snap.exists()) return 0;
+    const rawRooms = snap.val() as Record<string, RawRtdbRoom | null>;
+    const deletions: Record<string, null> = {};
+    let count = 0;
+
+    for (const [code, raw] of Object.entries(rawRooms)) {
+      if (!raw) {
+        deletions[code] = null;
+        count++;
+        continue;
+      }
+      const ts =
+        raw.meta?.updatedAt ||
+        raw.updatedAt ||
+        raw.turnTimestamp ||
+        raw.turnStartedAt ||
+        raw.meta?.createdAt ||
+        raw.createdAt ||
+        0;
+      if (ts === 0 || ts < cutoff) {
+        deletions[code] = null;
+        count++;
+      }
+    }
+
+    if (count > 0) {
+      await update(ref(db, 'rooms'), deletions);
+    }
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
+// Keep reference to orderByChild exported cleanly if needed
+export { orderByChild };
 
 function notifyLocalListeners(code: string, room: RoomData): void {
   broadcastChannel?.postMessage({ type: 'ROOM_UPDATE', code, room });
@@ -437,11 +528,14 @@ export interface CreateRoomParams {
   maxPlayers: number;
   gameConfig: Partial<GameLaunchConfig>;
   desiredCode?: string;
+  avatar?: string;
+  titleLabel?: string;
 }
 
 export async function createRoom(
   params: CreateRoomParams
 ): Promise<{ room: RoomData; backend: 'firebase' | 'local' }> {
+  void cleanupExpiredRooms();
   const code = (params.desiredCode?.trim().toUpperCase() || generateRoomCode()).slice(0, 6);
   const hostId = getOrCreatePlayerId();
   const now = Date.now();
@@ -455,6 +549,8 @@ export async function createRoom(
     lastSeen: now,
     disconnectedAt: null,
     wantsRematch: false,
+    ...(params.avatar ? { avatar: params.avatar } : {}),
+    ...(params.titleLabel ? { titleLabel: params.titleLabel } : {}),
   };
 
   const meta: RoomMeta = {
@@ -532,6 +628,8 @@ export async function joinRoom(params: {
   playerName: string;
   password?: string;
   expectedGameId?: GameId;
+  avatar?: string;
+  titleLabel?: string;
 }): Promise<
   | { ok: true; room: RoomData; seatIndex: number; backend: 'firebase' | 'local' }
   | { ok: false; error: JoinRoomError }
@@ -590,6 +688,8 @@ export async function joinRoom(params: {
       connected: true,
       disconnectedAt: null,
       lastSeen: now,
+      ...(params.avatar ? { avatar: params.avatar } : {}),
+      ...(params.titleLabel ? { titleLabel: params.titleLabel } : {}),
     };
     existingPlayers[playerId] = updatedPlayer;
     room.players = existingPlayers;
@@ -652,6 +752,8 @@ export async function joinRoom(params: {
     lastSeen: now,
     disconnectedAt: null,
     wantsRematch: false,
+    ...(params.avatar ? { avatar: params.avatar } : {}),
+    ...(params.titleLabel ? { titleLabel: params.titleLabel } : {}),
   };
 
   const nextPlayers: Record<string, RoomPlayer> = {};
@@ -788,6 +890,100 @@ export async function sendRoomReaction(
   rooms[cleanCode] = updated;
   writeLocalRooms(rooms);
   notifyLocalListeners(cleanCode, updated);
+}
+
+export async function sendRoomSocialEvent(
+  code: string,
+  params: {
+    senderName: string;
+    type: 'chat' | 'emoji' | 'taunt';
+    text?: string;
+    emoji?: string;
+    tauntId?: VoiceTauntId;
+  }
+): Promise<RoomSocialEvent> {
+  const cleanCode = code.trim().toUpperCase();
+  const senderId = getOrCreatePlayerId();
+  const ev: RoomSocialEvent = {
+    id: `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+    senderId,
+    senderName: params.senderName.trim() || 'Player',
+    type: params.type,
+    ...(params.text ? { text: params.text.trim().slice(0, 140) } : {}),
+    ...(params.emoji ? { emoji: params.emoji } : {}),
+    ...(params.tauntId ? { tauntId: params.tauntId } : {}),
+    timestamp: Date.now(),
+  };
+
+  if (isFirebaseConnected() && firebaseDb) {
+    const eventsRef = ref(firebaseDb, `rooms/${cleanCode}/socialEvents`);
+    await push(eventsRef, ev);
+    return ev;
+  }
+
+  const rooms = readLocalRooms();
+  const current = rooms[cleanCode];
+  if (!current) return ev;
+  const next = [...(current.socialEvents || []).slice(-39), ev];
+  const updated: RoomData = {
+    ...current,
+    socialEvents: next,
+    updatedAt: Date.now(),
+  };
+  rooms[cleanCode] = updated;
+  writeLocalRooms(rooms);
+  notifyLocalListeners(cleanCode, updated);
+  return ev;
+}
+
+export function subscribeToSocialEvents(
+  code: string,
+  callback: (events: RoomSocialEvent[]) => void
+): () => void {
+  const cleanCode = code.trim().toUpperCase();
+
+  if (isFirebaseConnected() && firebaseDb) {
+    const q = query(ref(firebaseDb, `rooms/${cleanCode}/socialEvents`), limitToLast(40));
+    const unsub: Unsubscribe = onValue(q, (snap) => {
+      callback(
+        snap.exists()
+          ? toSocialArray(snap.val() as RoomSocialEvent[] | Record<string, RoomSocialEvent>)
+          : []
+      );
+    });
+    return () => unsub();
+  }
+
+  const emitFromStore = () => {
+    const rooms = readLocalRooms();
+    callback(rooms[cleanCode]?.socialEvents || []);
+  };
+  emitFromStore();
+
+  const onMessage = (e: MessageEvent) => {
+    if (e.data?.type === 'ROOM_UPDATE' && e.data?.code === cleanCode) {
+      callback(toSocialArray(e.data.room?.socialEvents));
+    }
+  };
+  const onCustom = (e: Event) => {
+    const detail = (e as CustomEvent).detail;
+    if (detail?.code === cleanCode) {
+      callback(toSocialArray(detail.room?.socialEvents));
+    }
+  };
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === LOCAL_ROOMS_KEY) emitFromStore();
+  };
+
+  broadcastChannel?.addEventListener('message', onMessage);
+  window.addEventListener('majlis-room-update', onCustom);
+  window.addEventListener('storage', onStorage);
+
+  return () => {
+    broadcastChannel?.removeEventListener('message', onMessage);
+    window.removeEventListener('majlis-room-update', onCustom);
+    window.removeEventListener('storage', onStorage);
+  };
 }
 
 export async function toggleRematchVote(code: string, wantsRematch: boolean): Promise<void> {
@@ -978,4 +1174,431 @@ export function subscribeToRoom<TState = unknown>(
     window.removeEventListener('majlis-room-update', onCustom);
     window.removeEventListener('storage', onStorage);
   };
+}
+
+// ============================================================================
+// SPECTATOR MODE ("مشاهدة المباراة")
+// ============================================================================
+
+export async function joinAsSpectator(params: {
+  code: string;
+  playerName: string;
+  password?: string;
+  expectedGameId?: GameId;
+}): Promise<
+  | { ok: true; room: RoomData; backend: 'firebase' | 'local' }
+  | { ok: false; error: 'Room Not Found' | 'Incorrect Password' | 'Game Mismatch' }
+> {
+  const cleanCode = params.code.trim().toUpperCase();
+  if (!cleanCode || cleanCode.length !== 6) {
+    return { ok: false, error: 'Room Not Found' };
+  }
+
+  const room = await peekRoom(cleanCode);
+  if (!room) return { ok: false, error: 'Room Not Found' };
+  if (params.expectedGameId && room.gameId !== params.expectedGameId) {
+    return { ok: false, error: 'Game Mismatch' };
+  }
+  if (room.hasPassword) {
+    const enteredHash = hashPassword((params.password || '').trim());
+    if (enteredHash !== room.passwordHash) {
+      return { ok: false, error: 'Incorrect Password' };
+    }
+  }
+
+  const spectatorId = getOrCreatePlayerId();
+  const entry = {
+    id: spectatorId,
+    name: params.playerName.trim() || 'Spectator',
+    joinedAt: Date.now(),
+  };
+
+  if (isFirebaseConnected() && firebaseDb) {
+    const specRef = ref(firebaseDb, `rooms/${cleanCode}/spectators/${spectatorId}`);
+    await set(specRef, entry);
+    onDisconnect(specRef).remove().catch(() => {});
+    return { ok: true, room, backend: 'firebase' };
+  }
+
+  const rooms = readLocalRooms();
+  const current = rooms[cleanCode];
+  if (current) {
+    current.spectators = { ...(current.spectators || {}), [spectatorId]: entry };
+    writeLocalRooms(rooms);
+    notifyLocalListeners(cleanCode, current);
+  }
+  return { ok: true, room, backend: 'local' };
+}
+
+// ============================================================================
+// ONE-TAP QUICK MATCHMAKING ("لعب عشوائي سريع")
+// ============================================================================
+
+interface QuickMatchEntry {
+  playerId: string;
+  playerName: string;
+  avatar?: string;
+  titleLabel?: string;
+  gameConfig?: Partial<GameLaunchConfig>;
+  createdAt: number;
+  matchedRoomCode?: string;
+  guestId?: string;
+}
+
+const LOCAL_QUEUE_KEY = 'majlis_quick_match_queue_v1';
+
+function readLocalQueue(): Record<string, Record<string, QuickMatchEntry>> {
+  try {
+    const raw = localStorage.getItem(LOCAL_QUEUE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, Record<string, QuickMatchEntry>>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalQueue(q: Record<string, Record<string, QuickMatchEntry>>): void {
+  try {
+    localStorage.setItem(LOCAL_QUEUE_KEY, JSON.stringify(q));
+    broadcastChannel?.postMessage({ type: 'QUEUE_UPDATE', queue: q });
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function cancelQuickMatch(gameId: GameId): Promise<void> {
+  const myId = getOrCreatePlayerId();
+  if (isFirebaseConnected() && firebaseDb) {
+    await set(ref(firebaseDb, `matchmaking/${gameId}/${myId}`), null).catch(() => {});
+    return;
+  }
+  const q = readLocalQueue();
+  if (q[gameId]?.[myId]) {
+    delete q[gameId][myId];
+    writeLocalQueue(q);
+  }
+}
+
+export async function findOrWaitQuickMatch(params: {
+  gameId: GameId;
+  playerName: string;
+  avatar?: string;
+  titleLabel?: string;
+  gameConfig: Partial<GameLaunchConfig>;
+  onMatched: (info: { room: RoomData; seatIndex: number; isHost: boolean }) => void;
+}): Promise<() => void> {
+  const myId = getOrCreatePlayerId();
+  const now = Date.now();
+  const MAX_WAIT_TTL = 90_000;
+  let settled = false;
+  const cleanups: Array<() => void> = [];
+
+  const cleanup = () => {
+    settled = true;
+    for (const fn of cleanups) {
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+    void cancelQuickMatch(params.gameId);
+  };
+
+  if (isFirebaseConnected() && firebaseDb) {
+    const db = firebaseDb;
+    const queueRef = ref(db, `matchmaking/${params.gameId}`);
+    const snap = await get(queueRef);
+    const entries = (snap.exists() ? snap.val() : {}) as Record<string, QuickMatchEntry | null>;
+
+    // Look for an unmatched waiting player
+    let targetWaiter: QuickMatchEntry | null = null;
+    for (const [key, entry] of Object.entries(entries)) {
+      if (!entry || key === myId || entry.playerId === myId) continue;
+      if (entry.matchedRoomCode) continue;
+      if (now - (entry.createdAt || 0) > MAX_WAIT_TTL) continue;
+      if (!targetWaiter || entry.createdAt < targetWaiter.createdAt) {
+        targetWaiter = entry;
+      }
+    }
+
+    if (targetWaiter) {
+      const normalizedConfig: Partial<GameLaunchConfig> = {
+        ...params.gameConfig,
+        ...(params.gameId === 'ludo' ? { ludoVariant: '2p' } : {}),
+      };
+      const { room } = await createRoom({
+        gameId: params.gameId,
+        hostName: params.playerName,
+        maxPlayers: 2,
+        gameConfig: normalizedConfig,
+        avatar: params.avatar,
+        titleLabel: params.titleLabel,
+      });
+
+      await update(ref(db, `matchmaking/${params.gameId}/${targetWaiter.playerId}`), {
+        matchedRoomCode: room.code,
+        guestId: myId,
+      });
+
+      const unsubRoom = subscribeToRoom(room.code, (liveRoom) => {
+        if (settled || !liveRoom) return;
+        const count = Object.keys(liveRoom.players || {}).length;
+        if (count >= 2 && liveRoom.status === 'waiting') {
+          void updateRoomState(room.code, {
+            status: 'playing',
+            turnStartedAt: Date.now(),
+            lastAction: 'Quick Match started',
+          });
+        } else if (liveRoom.status === 'playing') {
+          settled = true;
+          unsubRoom();
+          params.onMatched({ room: liveRoom, seatIndex: 0, isHost: true });
+        }
+      });
+      cleanups.push(unsubRoom);
+      return cleanup;
+    }
+
+    // No waiter found -> enter queue and wait
+    const myRef = ref(db, `matchmaking/${params.gameId}/${myId}`);
+    const entry: QuickMatchEntry = {
+      playerId: myId,
+      playerName: params.playerName.trim() || 'Player',
+      ...(params.avatar ? { avatar: params.avatar } : {}),
+      ...(params.titleLabel ? { titleLabel: params.titleLabel } : {}),
+      gameConfig: params.gameConfig,
+      createdAt: now,
+    };
+    await set(myRef, entry);
+    onDisconnect(myRef).remove().catch(() => {});
+
+    const unsubWait = onValue(myRef, async (s) => {
+      if (settled || !s.exists()) return;
+      const val = s.val() as QuickMatchEntry;
+      if (val.matchedRoomCode) {
+        settled = true;
+        unsubWait();
+        await set(myRef, null).catch(() => {});
+        const joined = await joinRoom({
+          code: val.matchedRoomCode,
+          playerName: params.playerName,
+          expectedGameId: params.gameId,
+          avatar: params.avatar,
+          titleLabel: params.titleLabel,
+        });
+        if (joined.ok) {
+          params.onMatched({
+            room: joined.room,
+            seatIndex: joined.seatIndex,
+            isHost: false,
+          });
+        }
+      }
+    });
+    cleanups.push(unsubWait);
+    return cleanup;
+  }
+
+  // Local BroadcastChannel + localStorage fallback
+  const q = readLocalQueue();
+  const gameQueue = q[params.gameId] || {};
+  let localWaiter: QuickMatchEntry | null = null;
+  for (const [key, entry] of Object.entries(gameQueue)) {
+    if (!entry || key === myId || entry.matchedRoomCode) continue;
+    if (now - entry.createdAt > MAX_WAIT_TTL) continue;
+    localWaiter = entry;
+    break;
+  }
+
+  if (localWaiter) {
+    const normalizedConfig: Partial<GameLaunchConfig> = {
+      ...params.gameConfig,
+      ...(params.gameId === 'ludo' ? { ludoVariant: '2p' } : {}),
+    };
+    const { room } = await createRoom({
+      gameId: params.gameId,
+      hostName: params.playerName,
+      maxPlayers: 2,
+      gameConfig: normalizedConfig,
+      avatar: params.avatar,
+      titleLabel: params.titleLabel,
+    });
+    gameQueue[localWaiter.playerId] = {
+      ...localWaiter,
+      matchedRoomCode: room.code,
+      guestId: myId,
+    };
+    q[params.gameId] = gameQueue;
+    writeLocalQueue(q);
+
+    const unsubRoom = subscribeToRoom(room.code, (liveRoom) => {
+      if (settled || !liveRoom) return;
+      const count = Object.keys(liveRoom.players || {}).length;
+      if (count >= 2 && liveRoom.status === 'waiting') {
+        void updateRoomState(room.code, {
+          status: 'playing',
+          turnStartedAt: Date.now(),
+          lastAction: 'Quick Match started',
+        });
+      } else if (liveRoom.status === 'playing') {
+        settled = true;
+        unsubRoom();
+        params.onMatched({ room: liveRoom, seatIndex: 0, isHost: true });
+      }
+    });
+    cleanups.push(unsubRoom);
+    return cleanup;
+  }
+
+  gameQueue[myId] = {
+    playerId: myId,
+    playerName: params.playerName.trim() || 'Player',
+    createdAt: now,
+    gameConfig: params.gameConfig,
+  };
+  q[params.gameId] = gameQueue;
+  writeLocalQueue(q);
+
+  const checkLocalMatch = async () => {
+    if (settled) return;
+    const latest = readLocalQueue()[params.gameId]?.[myId];
+    if (latest?.matchedRoomCode) {
+      settled = true;
+      await cancelQuickMatch(params.gameId);
+      const joined = await joinRoom({
+        code: latest.matchedRoomCode,
+        playerName: params.playerName,
+        expectedGameId: params.gameId,
+        avatar: params.avatar,
+        titleLabel: params.titleLabel,
+      });
+      if (joined.ok) {
+        params.onMatched({ room: joined.room, seatIndex: joined.seatIndex, isHost: false });
+      }
+    }
+  };
+
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === LOCAL_QUEUE_KEY) void checkLocalMatch();
+  };
+  const onMsg = (e: MessageEvent) => {
+    if (e.data?.type === 'QUEUE_UPDATE') void checkLocalMatch();
+  };
+  window.addEventListener('storage', onStorage);
+  broadcastChannel?.addEventListener('message', onMsg);
+  cleanups.push(() => {
+    window.removeEventListener('storage', onStorage);
+    broadcastChannel?.removeEventListener('message', onMsg);
+  });
+
+  return cleanup;
+}
+
+// ============================================================================
+// WEBRTC VOICE SIGNALING (rooms/{roomCode}/webrtcSignals)
+// ============================================================================
+
+export interface VoicePeerState {
+  id: string;
+  name: string;
+  micActive: boolean;
+  speaking: boolean;
+  updatedAt: number;
+}
+
+export interface WebRtcSignalMessage {
+  id: string;
+  fromId: string;
+  toId: string;
+  type: 'offer' | 'answer' | 'ice';
+  sdp?: RTCSessionDescriptionInit;
+  candidate?: RTCIceCandidateInit;
+  timestamp: number;
+}
+
+export async function setVoicePeerState(
+  roomCode: string,
+  state: Omit<VoicePeerState, 'id'>
+): Promise<void> {
+  const cleanCode = roomCode.trim().toUpperCase();
+  const myId = getOrCreatePlayerId();
+  const payload: VoicePeerState = { id: myId, ...state };
+
+  if (isFirebaseConnected() && firebaseDb) {
+    const peerRef = ref(firebaseDb, `rooms/${cleanCode}/webrtcSignals/peers/${myId}`);
+    await set(peerRef, payload);
+    onDisconnect(peerRef).remove().catch(() => {});
+  }
+}
+
+export async function removeVoicePeerState(roomCode: string): Promise<void> {
+  const cleanCode = roomCode.trim().toUpperCase();
+  const myId = getOrCreatePlayerId();
+  if (isFirebaseConnected() && firebaseDb) {
+    await set(ref(firebaseDb, `rooms/${cleanCode}/webrtcSignals/peers/${myId}`), null).catch(
+      () => {}
+    );
+  }
+}
+
+export function subscribeToVoicePeers(
+  roomCode: string,
+  cb: (peers: Record<string, VoicePeerState>) => void
+): () => void {
+  const cleanCode = roomCode.trim().toUpperCase();
+  if (!isFirebaseConnected() || !firebaseDb) {
+    cb({});
+    return () => {};
+  }
+  const peersRef = ref(firebaseDb, `rooms/${cleanCode}/webrtcSignals/peers`);
+  const unsub = onValue(peersRef, (snap) => {
+    cb((snap.exists() ? snap.val() : {}) as Record<string, VoicePeerState>);
+  });
+  return () => unsub();
+}
+
+export async function sendWebRtcSignal(
+  roomCode: string,
+  msg: Omit<WebRtcSignalMessage, 'id' | 'timestamp'>
+): Promise<void> {
+  const cleanCode = roomCode.trim().toUpperCase();
+  if (!isFirebaseConnected() || !firebaseDb) return;
+  const payload: WebRtcSignalMessage = {
+    ...msg,
+    id: `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: Date.now(),
+  };
+  await push(ref(firebaseDb, `rooms/${cleanCode}/webrtcSignals/messages/${msg.toId}`), payload);
+}
+
+export function subscribeToWebRtcSignals(
+  roomCode: string,
+  onSignal: (msg: WebRtcSignalMessage) => void
+): () => void {
+  const cleanCode = roomCode.trim().toUpperCase();
+  const myId = getOrCreatePlayerId();
+  if (!isFirebaseConnected() || !firebaseDb) return () => {};
+
+  const inboxRef = ref(firebaseDb, `rooms/${cleanCode}/webrtcSignals/messages/${myId}`);
+  const seen = new Set<string>();
+  const startCutoff = Date.now() - 8000;
+
+  const unsub = onValue(inboxRef, (snap) => {
+    if (!snap.exists()) return;
+    const raw = snap.val() as Record<string, WebRtcSignalMessage>;
+    for (const [pushKey, msg] of Object.entries(raw)) {
+      if (!msg || seen.has(pushKey)) continue;
+      seen.add(pushKey);
+      if (msg.timestamp >= startCutoff) {
+        onSignal(msg);
+      }
+      // Remove processed signal message to keep RTDB tiny
+      if (firebaseDb) {
+        set(ref(firebaseDb, `rooms/${cleanCode}/webrtcSignals/messages/${myId}/${pushKey}`), null).catch(
+          () => {}
+        );
+      }
+    }
+  });
+  return () => unsub();
 }

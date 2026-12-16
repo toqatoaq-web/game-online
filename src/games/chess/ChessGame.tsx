@@ -4,7 +4,8 @@ import { GameLaunchConfig, RoomData } from '../../types/game';
 import { GameShell } from '../../components/GameShell';
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
-import { subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { reportTournamentMatchWinner } from '../../services/tournamentService';
 import { awardMatchXp } from '../../services/playerProfileService';
 import {
   ChessMove,
@@ -75,6 +76,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
       : 'w';
 
   const isHumanTurn =
+    !config.isSpectator &&
     state.status === 'playing' &&
     (config.mode === 'local' ||
       (config.mode === 'ai' && state.turn === 'w') ||
@@ -82,6 +84,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
 
   const syncOnline = useCallback(
     async (next: ChessState) => {
+      if (config.isSpectator) return;
       if (config.mode === 'online' && config.roomCode) {
         await updateRoomState(config.roomCode, {
           gameState: next,
@@ -90,14 +93,16 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
         });
       }
     },
-    [config.mode, config.roomCode]
+    [config.mode, config.roomCode, config.isSpectator]
   );
 
+  const spectatorHydratedRef = useRef(false);
   useEffect(() => {
     if (config.mode !== 'online' || !config.roomCode) return;
+    spectatorHydratedRef.current = false;
     const unsub = subscribeToRoom<ChessState>(config.roomCode, (room: RoomData<ChessState> | null) => {
       if (!room) return;
-      if (!room.gameState && config.isHost) {
+      if (!room.gameState && config.isHost && !config.isSpectator) {
         const seeded = { ...stateRef.current, turnId: Math.max(1, stateRef.current.turnId) };
         setState(seeded);
         updateRoomState(config.roomCode!, {
@@ -107,14 +112,16 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
         });
         return;
       }
-      if (room.gameState && room.gameState.turnId > stateRef.current.turnId) {
+      const needsSpectatorInit = Boolean(config.isSpectator && !spectatorHydratedRef.current);
+      if (room.gameState && (needsSpectatorInit || room.gameState.turnId > stateRef.current.turnId)) {
+        spectatorHydratedRef.current = true;
         setState(room.gameState);
         setSelectedSq(null);
         setPendingPromo(null);
       }
     });
     return () => unsub();
-  }, [config.mode, config.roomCode, config.isHost]);
+  }, [config.mode, config.roomCode, config.isHost, config.isSpectator]);
 
   const matchXpAwardedRef = useRef(false);
   useEffect(() => {
@@ -122,7 +129,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
       matchXpAwardedRef.current = false;
       return;
     }
-    if (matchXpAwardedRef.current) return;
+    if (config.isSpectator || matchXpAwardedRef.current) return;
     matchXpAwardedRef.current = true;
     const won =
       state.winner !== 'draw' &&
@@ -134,7 +141,24 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
       won,
       matchKey: `chess-${config.roomCode || 'local'}-${state.turnId}-${state.status}-${state.winner}`,
     });
-  }, [state.status, state.winner, state.turnId, myColor, config.mode, config.roomCode]);
+    if (won && config.mode === 'online' && config.tournamentCode && config.tournamentMatchId) {
+      void reportTournamentMatchWinner({
+        tournamentCode: config.tournamentCode,
+        matchId: config.tournamentMatchId,
+        winnerId: getOrCreatePlayerId(),
+      });
+    }
+  }, [
+    state.status,
+    state.winner,
+    state.turnId,
+    myColor,
+    config.mode,
+    config.roomCode,
+    config.isSpectator,
+    config.tournamentCode,
+    config.tournamentMatchId,
+  ]);
 
   // Chess Clocks tick (100ms precision for <10s tenths display)
   useEffect(() => {

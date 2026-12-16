@@ -4,7 +4,8 @@ import { GameLaunchConfig, RoomData } from '../../types/game';
 import { GameShell } from '../../components/GameShell';
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
-import { subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { reportTournamentMatchWinner } from '../../services/tournamentService';
 import { awardMatchXp } from '../../services/playerProfileService';
 import {
   chooseAIDominoAction,
@@ -144,6 +145,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       : 0;
 
   const isHumanTurn =
+    !config.isSpectator &&
     state.roundWinner === null &&
     state.matchWinner === null &&
     (config.mode === 'local' ||
@@ -152,6 +154,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
 
   const syncOnline = useCallback(
     async (next: DominoState) => {
+      if (config.isSpectator) return;
       if (config.mode === 'online' && config.roomCode) {
         await updateRoomState(config.roomCode, {
           gameState: next,
@@ -160,7 +163,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
         });
       }
     },
-    [config.mode, config.roomCode]
+    [config.mode, config.roomCode, config.isSpectator]
   );
 
   const matchXpAwardedRef = useRef(false);
@@ -169,7 +172,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       matchXpAwardedRef.current = false;
       return;
     }
-    if (matchXpAwardedRef.current) return;
+    if (config.isSpectator || matchXpAwardedRef.current) return;
     matchXpAwardedRef.current = true;
     const won =
       config.mode === 'local' ||
@@ -180,13 +183,32 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       won,
       matchKey: `domino-${config.roomCode || 'local'}-${state.roundNumber}-${state.turnId}-${state.matchWinner}`,
     });
-  }, [state.matchWinner, state.roundNumber, state.turnId, config.mode, config.roomCode, config.localPlayerIndex]);
+    if (won && config.mode === 'online' && config.tournamentCode && config.tournamentMatchId) {
+      void reportTournamentMatchWinner({
+        tournamentCode: config.tournamentCode,
+        matchId: config.tournamentMatchId,
+        winnerId: getOrCreatePlayerId(),
+      });
+    }
+  }, [
+    state.matchWinner,
+    state.roundNumber,
+    state.turnId,
+    config.mode,
+    config.roomCode,
+    config.localPlayerIndex,
+    config.isSpectator,
+    config.tournamentCode,
+    config.tournamentMatchId,
+  ]);
 
+  const spectatorHydratedRef = useRef(false);
   useEffect(() => {
     if (config.mode !== 'online' || !config.roomCode) return;
+    spectatorHydratedRef.current = false;
     const unsub = subscribeToRoom<DominoState>(config.roomCode, (room: RoomData<DominoState> | null) => {
       if (!room) return;
-      if (!room.gameState && config.isHost) {
+      if (!room.gameState && config.isHost && !config.isSpectator) {
         const seeded = { ...stateRef.current, turnId: Math.max(1, stateRef.current.turnId) };
         setState(seeded);
         updateRoomState(config.roomCode!, {
@@ -196,7 +218,9 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
         });
         return;
       }
-      if (room.gameState && room.gameState.turnId > stateRef.current.turnId) {
+      const needsSpectatorInit = Boolean(config.isSpectator && !spectatorHydratedRef.current);
+      if (room.gameState && (needsSpectatorInit || room.gameState.turnId > stateRef.current.turnId)) {
+        spectatorHydratedRef.current = true;
         const g0 = room.gameState.scores[0] - stateRef.current.scores[0];
         const g1 = room.gameState.scores[1] - stateRef.current.scores[1];
         if (g0 > 0) spawnScorePopup(g0, 0);
@@ -206,7 +230,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       }
     });
     return () => unsub();
-  }, [config.mode, config.roomCode, config.isHost, spawnScorePopup]);
+  }, [config.mode, config.roomCode, config.isHost, config.isSpectator, spawnScorePopup]);
 
   const snakeLayout = useMemo(
     () => computeSnakeLayout(state.chain, boxW, boxH),
