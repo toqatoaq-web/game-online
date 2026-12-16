@@ -1,0 +1,8 @@
+{
+  "name": "Majlis Royale — Tabletop & Board Gaming Club",
+  "description": "Luxury 6-game multiplayer tabletop club featuring 8-Ball Pool, Tawla 31, Egyptian El-Ada Tawla, Ludo Club, Dominoes, and 3D Chess Realm with offline AI, local pass-and-play, and live multiplayer rooms.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

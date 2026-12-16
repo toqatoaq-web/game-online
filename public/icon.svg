@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#14203B"/>
+      <stop offset="100%" stop-color="#0B1120"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="50%" stop-color="#D4AF37"/>
+      <stop offset="100%" stop-color="#9A7214"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect x="28" y="28" width="456" height="456" rx="92" fill="none" stroke="url(#gold)" stroke-width="6" opacity="0.45"/>
+  <!-- Octagram / Arabesque Star Emblem -->
+  <g transform="translate(256 256)">
+    <rect x="-108" y="-108" width="216" height="216" rx="16" fill="none" stroke="url(#gold)" stroke-width="12"/>
+    <rect x="-108" y="-108" width="216" height="216" rx="16" transform="rotate(45)" fill="none" stroke="url(#gold)" stroke-width="12"/>
+    <circle cx="0" cy="0" r="64" fill="#0F5132" stroke="url(#gold)" stroke-width="10"/>
+    <text x="0" y="22" text-anchor="middle" font-family="Georgia, serif" font-weight="bold" font-size="72" fill="#FDE68A">M</text>
+  </g>
+</svg>
