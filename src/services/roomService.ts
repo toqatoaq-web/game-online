@@ -23,8 +23,11 @@ export interface FirebaseUserConfig {
   apiKey: string;
   authDomain?: string;
   databaseURL: string;
-  projectId: string;
+  projectId?: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
   appId?: string;
+  measurementId?: string;
 }
 
 export const RECONNECT_GRACE_MS = 45_000;
@@ -32,6 +35,18 @@ export const RECONNECT_GRACE_MS = 45_000;
 const FIREBASE_CFG_KEY = 'majlis_firebase_config_v1';
 const LOCAL_ROOMS_KEY = 'majlis_local_rooms_v1';
 const PLAYER_ID_KEY = 'majlis_player_id_v1';
+const PERSISTENT_PLAYER_ID_KEY = 'majlis_persistent_player_id_v1';
+
+const DEFAULT_FIREBASE_CONFIG: FirebaseUserConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || '',
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '',
+  databaseURL: import.meta.env.VITE_FIREBASE_DATABASE_URL || '',
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || '',
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '',
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || '',
+  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || '',
+};
 
 let firebaseApp: FirebaseApp | null = null;
 let firebaseDb: Database | null = null;
@@ -53,18 +68,62 @@ export function getOrCreatePlayerId(): string {
   }
 }
 
+export function getPersistentPlayerId(): string {
+  try {
+    let id = localStorage.getItem(PERSISTENT_PLAYER_ID_KEY);
+    if (!id) {
+      id = 'plr_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+      localStorage.setItem(PERSISTENT_PLAYER_ID_KEY, id);
+    }
+    return id;
+  } catch {
+    return getOrCreatePlayerId();
+  }
+}
+
+function hasRequiredFirebaseKeys(cfg: Partial<FirebaseUserConfig> | null | undefined): cfg is FirebaseUserConfig {
+  return Boolean(cfg && cfg.apiKey && cfg.apiKey.trim() && cfg.databaseURL && cfg.databaseURL.trim());
+}
+
 export function getSavedFirebaseConfig(): FirebaseUserConfig | null {
   try {
     const raw = localStorage.getItem(FIREBASE_CFG_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as FirebaseUserConfig;
-    if (parsed && parsed.databaseURL && parsed.apiKey && parsed.projectId) {
+    if (hasRequiredFirebaseKeys(parsed)) {
       return parsed;
     }
     return null;
   } catch {
     return null;
   }
+}
+
+export function getActiveFirebaseConfig(): FirebaseUserConfig | null {
+  const saved = getSavedFirebaseConfig();
+  if (saved) return saved;
+  if (hasRequiredFirebaseKeys(DEFAULT_FIREBASE_CONFIG)) {
+    const clean: FirebaseUserConfig = {
+      apiKey: DEFAULT_FIREBASE_CONFIG.apiKey.trim(),
+      databaseURL: DEFAULT_FIREBASE_CONFIG.databaseURL.trim(),
+      ...(DEFAULT_FIREBASE_CONFIG.authDomain ? { authDomain: DEFAULT_FIREBASE_CONFIG.authDomain.trim() } : {}),
+      ...(DEFAULT_FIREBASE_CONFIG.projectId ? { projectId: DEFAULT_FIREBASE_CONFIG.projectId.trim() } : {}),
+      ...(DEFAULT_FIREBASE_CONFIG.storageBucket ? { storageBucket: DEFAULT_FIREBASE_CONFIG.storageBucket.trim() } : {}),
+      ...(DEFAULT_FIREBASE_CONFIG.messagingSenderId
+        ? { messagingSenderId: DEFAULT_FIREBASE_CONFIG.messagingSenderId.trim() }
+        : {}),
+      ...(DEFAULT_FIREBASE_CONFIG.appId ? { appId: DEFAULT_FIREBASE_CONFIG.appId.trim() } : {}),
+      ...(DEFAULT_FIREBASE_CONFIG.measurementId
+        ? { measurementId: DEFAULT_FIREBASE_CONFIG.measurementId.trim() }
+        : {}),
+    };
+    return clean;
+  }
+  return null;
+}
+
+export function isFirebaseConfigured(): boolean {
+  return Boolean(getActiveFirebaseConfig());
 }
 
 /**
@@ -75,13 +134,18 @@ export function parseFirebaseConfigInput(rawInput: string): FirebaseUserConfig |
   if (!trimmed) return null;
   try {
     const parsed = JSON.parse(trimmed) as Partial<FirebaseUserConfig>;
-    if (parsed.apiKey && parsed.databaseURL && parsed.projectId) {
+    if (parsed.apiKey && parsed.databaseURL) {
       return {
         apiKey: String(parsed.apiKey).trim(),
         databaseURL: String(parsed.databaseURL).trim(),
-        projectId: String(parsed.projectId).trim(),
+        ...(parsed.projectId ? { projectId: String(parsed.projectId).trim() } : {}),
         ...(parsed.authDomain ? { authDomain: String(parsed.authDomain).trim() } : {}),
+        ...(parsed.storageBucket ? { storageBucket: String(parsed.storageBucket).trim() } : {}),
+        ...(parsed.messagingSenderId
+          ? { messagingSenderId: String(parsed.messagingSenderId).trim() }
+          : {}),
         ...(parsed.appId ? { appId: String(parsed.appId).trim() } : {}),
+        ...(parsed.measurementId ? { measurementId: String(parsed.measurementId).trim() } : {}),
       };
     }
   } catch {
@@ -99,14 +163,20 @@ export function parseFirebaseConfigInput(rawInput: string): FirebaseUserConfig |
       const databaseURL = extract('databaseURL');
       const projectId = extract('projectId');
       const authDomain = extract('authDomain');
+      const storageBucket = extract('storageBucket');
+      const messagingSenderId = extract('messagingSenderId');
       const appId = extract('appId');
-      if (apiKey && databaseURL && projectId) {
+      const measurementId = extract('measurementId');
+      if (apiKey && databaseURL) {
         return {
           apiKey,
           databaseURL,
-          projectId,
+          ...(projectId ? { projectId } : {}),
           ...(authDomain ? { authDomain } : {}),
+          ...(storageBucket ? { storageBucket } : {}),
+          ...(messagingSenderId ? { messagingSenderId } : {}),
           ...(appId ? { appId } : {}),
+          ...(measurementId ? { measurementId } : {}),
         };
       }
     }
@@ -123,7 +193,7 @@ export async function saveFirebaseConfig(config: FirebaseUserConfig | null): Pro
     }
     if (!config) {
       localStorage.removeItem(FIREBASE_CFG_KEY);
-      return true;
+      return initFirebaseFromSaved();
     }
     localStorage.setItem(FIREBASE_CFG_KEY, JSON.stringify(config));
     return initFirebaseFromSaved();
@@ -133,7 +203,7 @@ export async function saveFirebaseConfig(config: FirebaseUserConfig | null): Pro
 }
 
 export function initFirebaseFromSaved(): boolean {
-  const cfg = getSavedFirebaseConfig();
+  const cfg = getActiveFirebaseConfig();
   if (!cfg) return false;
   try {
     const existing = getApps().find((a) => a.name === 'majlis-rtdb');
@@ -151,9 +221,20 @@ export function initFirebaseFromSaved(): boolean {
   }
 }
 
+export function getFirebaseDb(): Database | null {
+  if (!firebaseDb) {
+    initFirebaseFromSaved();
+  }
+  return firebaseDb;
+}
+
 export function isFirebaseConnected(): boolean {
   if (firebaseDb) return true;
   return initFirebaseFromSaved();
+}
+
+if (typeof window !== 'undefined') {
+  initFirebaseFromSaved();
 }
 
 export function generateRoomCode(): string {

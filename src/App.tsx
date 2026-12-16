@@ -2,11 +2,18 @@ import React, { useEffect, useState } from 'react';
 import { Settings, Volume2, VolumeX } from 'lucide-react';
 import { GameCatalogItem, GameLaunchConfig } from './types/game';
 import { soundEngine } from './utils/soundEngine';
-import { isFirebaseConnected, peekRoom } from './services/roomService';
+import { isFirebaseConfigured, isFirebaseConnected, peekRoom } from './services/roomService';
+import {
+  PlayerProfile,
+  getLevelProgress,
+  loadPlayerProfile,
+  subscribePlayerProfile,
+} from './services/playerProfileService';
 import { PWAInstallButton, OfflineIndicator } from './components/PWAInstallButton';
 import { FirebaseConfigModal } from './components/FirebaseConfigModal';
 import { ModeSelectorModal } from './components/ModeSelectorModal';
 import { MultiplayerModal } from './components/MultiplayerModal';
+import { PlayerProfileModal } from './components/PlayerProfileModal';
 import { PoolGame } from './games/pool/PoolGame';
 import { Tawla31Game } from './games/tawla31/Tawla31Game';
 import { TawlaRegularGame } from './games/tawlaRegular/TawlaRegularGame';
@@ -102,10 +109,20 @@ export default function App() {
   const [activeLaunch, setActiveLaunch] = useState<GameLaunchConfig | null>(null);
   const [rematchEpoch, setRematchEpoch] = useState(0);
   const [showFirebaseModal, setShowFirebaseModal] = useState(false);
+  const [showProfileModal, setShowProfileModal] = useState(false);
   const [firebaseReady, setFirebaseReady] = useState(() => isFirebaseConnected());
+  const [profile, setProfile] = useState<PlayerProfile>(() => loadPlayerProfile());
   const [muted, setMuted] = useState(() => soundEngine.isMuted());
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
   const { timeStr, dateStr } = useDigitalClock();
+
+  const firebaseConfigured = firebaseReady || isFirebaseConfigured();
+  const levelProgress = getLevelProgress(profile.xp);
+
+  useEffect(() => {
+    const unsub = subscribePlayerProfile((updated) => setProfile(updated));
+    return () => unsub();
+  }, [firebaseReady]);
 
   // Auto-detect ?room=CODE invite URL parameter
   useEffect(() => {
@@ -169,39 +186,68 @@ export default function App() {
           'radial-gradient(ellipse at 50% -10%, rgba(15, 81, 50, 0.34) 0%, rgba(11, 17, 32, 0.96) 55%, #070B14 100%)',
       }}
     >
-      {/* Top Bar (3-Zone Contract: Brand · Live Clock · Actions) */}
-      <header className="shrink-0 h-14 sm:h-16 px-3 sm:px-6 flex items-center justify-between gap-4 sm:gap-8 border-b border-amber-400/15 bg-slate-950/60 backdrop-blur-md">
+      {/* Top Bar (3-Zone Contract: Brand · Live Clock · Profile & Actions) */}
+      <header className="shrink-0 h-14 sm:h-16 px-2.5 sm:px-6 flex items-center justify-between gap-2 sm:gap-6 border-b border-amber-400/15 bg-slate-950/60 backdrop-blur-md">
         <a
           href="/"
           onClick={(e) => {
             e.preventDefault();
           }}
-          className="font-display text-lg sm:text-xl font-bold tracking-wide gold-gradient-text whitespace-nowrap shrink-0"
+          className="font-display text-base sm:text-xl font-bold tracking-wide gold-gradient-text whitespace-nowrap shrink-0"
         >
           Majlis Royale
         </a>
 
-        <div className="hidden sm:flex items-center gap-2 text-xs font-mono-tabular text-slate-300 whitespace-nowrap shrink-0">
+        <div className="hidden md:flex items-center gap-2 text-xs font-mono-tabular text-slate-300 whitespace-nowrap shrink-0">
           <span className="text-amber-200 font-semibold">{timeStr}</span>
           <span aria-hidden="true" className="text-slate-500">·</span>
           <span className="text-slate-400">{dateStr}</span>
         </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 min-w-0">
+          {/* Player Level Badge & XP Progress Button */}
           <button
             type="button"
             onClick={() => {
               soundEngine.uiClick();
-              setShowFirebaseModal(true);
+              setShowProfileModal(true);
             }}
-            aria-label="Server Settings"
-            className="min-h-[44px] px-2.5 sm:px-3 rounded-xl border border-slate-700/80 bg-slate-900/70 text-xs font-medium text-slate-200 hover:border-amber-400/45 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            aria-label={`Player Profile: ${profile.nickname}, Level ${levelProgress.level}`}
+            className="min-h-[44px] px-2 sm:px-3 rounded-xl border border-amber-400/35 bg-slate-900/80 hover:border-amber-400/65 flex items-center gap-2 cursor-pointer max-w-[148px] sm:max-w-[200px]"
           >
-            <Settings className={`w-4 h-4 ${firebaseReady ? 'text-emerald-400' : 'text-amber-300'}`} />
-            <span className="hidden md:inline">
-              {firebaseReady ? 'Server Ready' : 'Server Settings'}
-            </span>
+            <span className="text-base sm:text-lg leading-none shrink-0">{profile.avatar}</span>
+            <div className="flex flex-col items-start min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 w-full min-w-0">
+                <span className="text-[11px] sm:text-xs font-bold text-amber-200 font-mono-tabular shrink-0">
+                  Lv.{levelProgress.level}
+                </span>
+                <span className="text-[11px] sm:text-xs font-medium text-slate-200 truncate">
+                  {profile.nickname}
+                </span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-slate-950 overflow-hidden mt-0.5 border border-slate-800">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-amber-400 to-emerald-400 transition-all duration-300"
+                  style={{ width: `${Math.max(6, levelProgress.progressPct)}%` }}
+                />
+              </div>
+            </div>
           </button>
+
+          {!firebaseConfigured && (
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.uiClick();
+                setShowFirebaseModal(true);
+              }}
+              aria-label="Server Settings"
+              className="min-h-[44px] px-2.5 sm:px-3 rounded-xl border border-slate-700/80 bg-slate-900/70 text-xs font-medium text-slate-200 hover:border-amber-400/45 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <Settings className="w-4 h-4 text-amber-300" />
+              <span className="hidden md:inline">Server Settings</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -305,6 +351,7 @@ export default function App() {
       {/* Modals */}
       <ModeSelectorModal
         game={selectedCatalogGame}
+        defaultPlayerName={profile.nickname}
         onClose={() => setSelectedCatalogGame(null)}
         onLaunch={(cfg) => {
           setSelectedCatalogGame(null);
@@ -318,6 +365,7 @@ export default function App() {
           game={inviteModal.game}
           initialAction="join"
           initialRoomCode={inviteModal.roomCode}
+          initialNickname={profile.nickname}
           onClose={() => setInviteModal(null)}
           onLaunch={(cfg) => {
             setInviteModal(null);
@@ -331,6 +379,12 @@ export default function App() {
         isOpen={showFirebaseModal}
         onClose={() => setShowFirebaseModal(false)}
         onSaved={(connected) => setFirebaseReady(connected)}
+      />
+
+      <PlayerProfileModal
+        isOpen={showProfileModal}
+        profile={profile}
+        onClose={() => setShowProfileModal(false)}
       />
 
       <OfflineIndicator />

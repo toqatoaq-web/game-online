@@ -1,18 +1,31 @@
 export type BallGroup = 'solids' | 'stripes' | null;
 export type FeltTheme = 'emerald' | 'tournamentBlue';
 
+export type CueArtVariant =
+  | 'royal-monarch'
+  | 'dragons-breath'
+  | 'cyber-phantom'
+  | 'golden-pharaoh'
+  | 'glacier-frost'
+  | 'steampunk-chrono'
+  | 'emerald-celtic'
+  | 'archangel'
+  | 'crimson-racer'
+  | 'tiger-imperial';
+
 export interface CueStickSpec {
-  id: string;
+  id: CueArtVariant;
   name: string;
   subtitle: string;
-  powerMultiplier: number; // 0.90 - 1.16
-  aimLength: number; // 1.0 - 2.3
-  spinControl: number; // 0.65 - 1.35
-  shotTimerSec: number; // 25 - 45
+  powerMultiplier: number; // 0.94 - 1.20
+  aimLength: number; // 1.20 - 2.35
+  spinControl: number; // 0.85 - 1.38
+  shotTimerSec: number; // 28 - 46
   shaftColor: string;
   buttColor: string;
   wrapColor: string;
   accentColor: string;
+  isCarbonShaft?: boolean;
   unlockRequirementText: string;
   requiredBalls: number;
   requiredWins: number;

@@ -5,6 +5,7 @@ import { GameShell } from '../../components/GameShell';
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
 import { subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { awardMatchXp } from '../../services/playerProfileService';
 import {
   chooseAIDominoAction,
   computeAllFivesOpenSum,
@@ -161,6 +162,25 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
     },
     [config.mode, config.roomCode]
   );
+
+  const matchXpAwardedRef = useRef(false);
+  useEffect(() => {
+    if (state.matchWinner === null) {
+      matchXpAwardedRef.current = false;
+      return;
+    }
+    if (matchXpAwardedRef.current) return;
+    matchXpAwardedRef.current = true;
+    const won =
+      config.mode === 'local' ||
+      (config.mode === 'ai' && state.matchWinner === 0) ||
+      (config.mode === 'online' && state.matchWinner === (config.localPlayerIndex ?? 0));
+    awardMatchXp({
+      gameId: 'domino',
+      won,
+      matchKey: `domino-${config.roomCode || 'local'}-${state.roundNumber}-${state.turnId}-${state.matchWinner}`,
+    });
+  }, [state.matchWinner, state.roundNumber, state.turnId, config.mode, config.roomCode, config.localPlayerIndex]);
 
   useEffect(() => {
     if (config.mode !== 'online' || !config.roomCode) return;

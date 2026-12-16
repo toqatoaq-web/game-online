@@ -25,6 +25,7 @@ import {
   createRoom,
   generateRoomCode,
   getOrCreatePlayerId,
+  isFirebaseConfigured,
   isFirebaseConnected,
   joinRoom,
   subscribeToRoom,
@@ -229,6 +230,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
   };
 
   const firebaseActive = isFirebaseConnected();
+  const firebaseConfigured = isFirebaseConfigured();
   const roomPlayers = activeRoom
     ? Object.values(activeRoom.players || {}).sort((a, b) => a.seatIndex - b.seatIndex)
     : [];
@@ -250,18 +252,20 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
             {firebaseActive ? 'Firebase Cloud RTDB' : 'Local BroadcastChannel'}
           </span>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            soundEngine.uiClick();
-            onOpenServerSettings();
-          }}
-          aria-label="Server Settings"
-          className="min-h-[38px] px-2.5 rounded-lg text-amber-300 hover:bg-white/5 font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
-        >
-          <Settings className="w-4 h-4" />
-          <span>Server Settings</span>
-        </button>
+        {!firebaseConfigured && (
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.uiClick();
+              onOpenServerSettings();
+            }}
+            aria-label="Server Settings"
+            className="min-h-[38px] px-2.5 rounded-lg text-amber-300 hover:bg-white/5 font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+          >
+            <Settings className="w-4 h-4" />
+            <span>Server Settings</span>
+          </button>
+        )}
       </div>
 
       {!activeRoom && (

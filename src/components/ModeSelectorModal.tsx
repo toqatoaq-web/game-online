@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Bot, Users, Globe, Play, X } from 'lucide-react';
 import {
   AIDifficulty,
@@ -14,6 +14,7 @@ import { MultiplayerModal } from './MultiplayerModal';
 
 interface Props {
   game: GameCatalogItem | null;
+  defaultPlayerName?: string;
   onClose: () => void;
   onLaunch: (config: GameLaunchConfig) => void;
   onOpenFirebaseModal: () => void;
@@ -21,14 +22,27 @@ interface Props {
 
 export const ModeSelectorModal: React.FC<Props> = ({
   game,
+  defaultPlayerName = 'Player 1',
   onClose,
   onLaunch,
   onOpenFirebaseModal,
 }) => {
   const [mode, setMode] = useState<PlayMode>('ai');
   const [difficulty, setDifficulty] = useState<AIDifficulty>('medium');
-  const [playerName, setPlayerName] = useState('Player 1');
-  const [localNames, setLocalNames] = useState(['Player 1', 'Player 2', 'Player 3', 'Player 4']);
+  const [playerName, setPlayerName] = useState(defaultPlayerName);
+  const [localNames, setLocalNames] = useState([
+    defaultPlayerName,
+    'Player 2',
+    'Player 3',
+    'Player 4',
+  ]);
+
+  useEffect(() => {
+    if (defaultPlayerName) {
+      setPlayerName(defaultPlayerName);
+      setLocalNames((prev) => [defaultPlayerName, prev[1], prev[2], prev[3]]);
+    }
+  }, [defaultPlayerName, game]);
 
   // Game-specific variants for offline modes
   const [ludoVariant, setLudoVariant] = useState<LudoVariant>('4p');

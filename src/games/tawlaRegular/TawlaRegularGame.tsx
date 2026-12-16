@@ -5,6 +5,7 @@ import { GameShell } from '../../components/GameShell';
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
 import { subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { awardMatchXp } from '../../services/playerProfileService';
 import { rollTawlaDice } from '../tawla31/engine';
 import { CarvedBoardRegular, TawlaWoodThemeReg } from './CarvedBoardRegular';
 import { TumblingDice } from './TumblingDice';
@@ -100,6 +101,25 @@ export const TawlaRegularGame: React.FC<Props> = ({ config, onExit }) => {
       setSelectedPoint('bar');
     }
   }, [isHumanTurn, state.hasRolled, turnMovesComplete, state.bar, state.currentPlayer]);
+
+  const matchXpAwardedRef = useRef(false);
+  useEffect(() => {
+    if (state.roundWinner === null) {
+      matchXpAwardedRef.current = false;
+      return;
+    }
+    if (matchXpAwardedRef.current) return;
+    matchXpAwardedRef.current = true;
+    const won =
+      config.mode === 'local' ||
+      (config.mode === 'ai' && state.roundWinner === 0) ||
+      (config.mode === 'online' && state.roundWinner === (config.localPlayerIndex ?? 0));
+    awardMatchXp({
+      gameId: 'tawlaRegular',
+      won,
+      matchKey: `tawlaRegular-${config.roomCode || 'local'}-${state.roundNumber}-${state.turnId}-${state.roundWinner}`,
+    });
+  }, [state.roundWinner, state.roundNumber, state.turnId, config.mode, config.roomCode, config.localPlayerIndex]);
 
   const legalTargets = useMemo(() => {
     if (selectedPoint === null || !isHumanTurn || turnMovesComplete) return [];

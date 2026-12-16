@@ -36,7 +36,7 @@ export const FirebaseConfigModal: React.FC<Props> = ({ isOpen, onClose, onSaved 
     if (parsed) {
       setApiKey(parsed.apiKey);
       setDatabaseURL(parsed.databaseURL);
-      setProjectId(parsed.projectId);
+      setProjectId(parsed.projectId || '');
       setAuthDomain(parsed.authDomain || '');
       setAppId(parsed.appId || '');
     }
@@ -51,19 +51,19 @@ export const FirebaseConfigModal: React.FC<Props> = ({ isOpen, onClose, onSaved 
       cfg = parseFirebaseConfigInput(jsonPaste);
       if (!cfg) {
         setError(
-          'Paste a valid Firebase Web Config JSON containing apiKey, databaseURL, and projectId.'
+          'Paste a valid Firebase Web Config JSON containing apiKey and databaseURL.'
         );
         return;
       }
     } else {
-      if (!apiKey.trim() || !databaseURL.trim() || !projectId.trim()) {
-        setError('API Key, Database URL, and Project ID are required.');
+      if (!apiKey.trim() || !databaseURL.trim()) {
+        setError('API Key and Database URL are required.');
         return;
       }
       cfg = {
         apiKey: apiKey.trim(),
         databaseURL: databaseURL.trim(),
-        projectId: projectId.trim(),
+        ...(projectId.trim() ? { projectId: projectId.trim() } : {}),
         ...(authDomain.trim() ? { authDomain: authDomain.trim() } : {}),
         ...(appId.trim() ? { appId: appId.trim() } : {}),
       };

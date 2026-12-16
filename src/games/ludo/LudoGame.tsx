@@ -1,11 +1,36 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Dices, ShieldCheck, Star, Trophy, Users } from 'lucide-react';
+import {
+  Check,
+  Dices,
+  ImagePlus,
+  Palette,
+  ShieldCheck,
+  SlidersHorizontal,
+  Star,
+  Trash2,
+  Trophy,
+  Users,
+  X,
+} from 'lucide-react';
 import { GameLaunchConfig, LudoVariant, RoomData } from '../../types/game';
 import { GameShell } from '../../components/GameShell';
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
 import { subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { awardMatchXp, syncProfileUnlocks } from '../../services/playerProfileService';
 import { Dice3D } from '../tawlaCommon/Dice3D';
+import {
+  BUILTIN_LUDO_BOARDS,
+  CustomLudoBoard,
+  deleteCustomLudoBoard,
+  GridInsetBox,
+  loadCustomLudoBoards,
+  loadSelectedLudoBoardId,
+  LudoBoardThemeId,
+  processCustomLudoBoardFile,
+  saveSelectedLudoBoardId,
+  upsertCustomLudoBoard,
+} from './boardThemes';
 import {
   applyLudoRoll,
   chooseAILudoToken,
@@ -25,45 +50,39 @@ interface Props {
   onExit: () => void;
 }
 
+// Quadrant order aligned 1:1 with Classic & Luxury Ludo Boards:
+// Seat 0 = Top-Left Red, Seat 1 = Top-Right Green, Seat 2 = Bottom-Right Blue, Seat 3 = Bottom-Left Yellow
 const COLOR_STYLES: Record<
   number,
-  { name: string; bg: string; border: string; light: string; hex: string; darkHex: string; lightHex: string }
+  { name: string; hex: string; darkHex: string; lightHex: string; rimHex: string }
 > = {
   0: {
-    name: 'Ruby',
-    bg: 'bg-rose-600',
-    border: 'border-rose-300',
-    light: 'bg-rose-500/20',
+    name: 'Red',
     hex: '#E11D48',
-    darkHex: '#881337',
+    darkHex: '#7F1D1D',
     lightHex: '#FDA4AF',
+    rimHex: '#FFE4E6',
   },
   1: {
-    name: 'Emerald',
-    bg: 'bg-emerald-600',
-    border: 'border-emerald-300',
-    light: 'bg-emerald-500/20',
+    name: 'Green',
     hex: '#059669',
     darkHex: '#064E3B',
     lightHex: '#6EE7B7',
+    rimHex: '#D1FAE5',
   },
   2: {
-    name: 'Amber',
-    bg: 'bg-amber-500',
-    border: 'border-amber-200',
-    light: 'bg-amber-500/20',
-    hex: '#D97706',
-    darkHex: '#78350F',
-    lightHex: '#FDE68A',
-  },
-  3: {
-    name: 'Sapphire',
-    bg: 'bg-blue-600',
-    border: 'border-blue-300',
-    light: 'bg-blue-500/20',
+    name: 'Blue',
     hex: '#2563EB',
     darkHex: '#1E3A8A',
     lightHex: '#93C5FD',
+    rimHex: '#DBEAFE',
+  },
+  3: {
+    name: 'Yellow',
+    hex: '#EAB308',
+    darkHex: '#854D0E',
+    lightHex: '#FEF08A',
+    rimHex: '#FEF9C3',
   },
 };
 
@@ -82,8 +101,31 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
     null
   );
 
+  // Board Theme ("تغيير الأرض") + IndexedDB Custom Uploads
+  const [boardThemeId, setBoardThemeId] = useState<LudoBoardThemeId>(() =>
+    loadSelectedLudoBoardId()
+  );
+  const [customBoards, setCustomBoards] = useState<CustomLudoBoard[]>([]);
+  const [showThemeModal, setShowThemeModal] = useState(false);
+  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   const stateRef = useRef(state);
   stateRef.current = state;
+  const timersRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    loadCustomLudoBoards().then((list) => {
+      if (active) setCustomBoards(list);
+    });
+    return () => {
+      active = false;
+      for (const tid of timersRef.current) window.clearTimeout(tid);
+      timersRef.current = [];
+    };
+  }, []);
 
   const { ref: boardWrapRef, width: wrapW, height: wrapH } = useElementSize<HTMLDivElement>();
   const boardSize = wrapW > 0 && wrapH > 0 ? Math.floor(Math.min(wrapW, wrapH)) : 0;
@@ -132,6 +174,34 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
     return () => unsub();
   }, [config.mode, config.roomCode, config.isHost]);
 
+  const matchXpAwardedRef = useRef(false);
+  useEffect(() => {
+    if (!state.winnerText) {
+      matchXpAwardedRef.current = false;
+      return;
+    }
+    if (matchXpAwardedRef.current) return;
+    matchXpAwardedRef.current = true;
+    let won = config.mode === 'local';
+    if (!won) {
+      const mySeatIdx = config.mode === 'ai' ? 0 : (config.localPlayerIndex ?? 0);
+      const mySeat = state.activeSeats[mySeatIdx];
+      if (mySeat !== undefined) {
+        if (state.variant === '2v2') {
+          const teamSeats = state.activeSeats.filter((s) => s % 2 === mySeat % 2);
+          won = teamSeats.every((s) => state.tokens[s].every((p) => p === 56));
+        } else {
+          won = state.tokens[mySeat].every((p) => p === 56);
+        }
+      }
+    }
+    awardMatchXp({
+      gameId: 'ludo',
+      won,
+      matchKey: `ludo-${config.roomCode || 'local'}-${state.turnId}-${state.winnerText}`,
+    });
+  }, [state.winnerText, state.turnId, state.activeSeats, state.variant, state.tokens, config.mode, config.roomCode, config.localPlayerIndex]);
+
   const movableTokens = useMemo(
     () => (isHumanTurn ? getMovableTokenIndices(state) : []),
     [isHumanTurn, state]
@@ -145,12 +215,13 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
     setRolling(true);
     const val = Math.floor(Math.random() * 6) + 1;
 
-    setTimeout(() => {
+    const tid = window.setTimeout(() => {
       setRolling(false);
       const next = applyLudoRoll(stateRef.current, val);
       setState(next);
       syncOnline(next);
     }, 420);
+    timersRef.current.push(tid);
   }, [animatingToken, syncOnline]);
 
   const runTokenMoveWithHop = useCallback(
@@ -176,7 +247,8 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
           soundEngine.ludoHop();
           setAnimatingToken({ seat, tokenIdx, progress: steps[i] });
           i++;
-          setTimeout(stepNext, 95);
+          const tid = window.setTimeout(stepNext, 95);
+          timersRef.current.push(tid);
         } else {
           setAnimatingToken(null);
           const finalProg = steps[steps.length - 1];
@@ -184,7 +256,8 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
           if (landedGlobal !== null && SAFE_TRACK_INDICES.has(landedGlobal)) {
             const [sr, sc] = OUTER_TRACK[landedGlobal];
             setSafeStarBurst({ row: sr, col: sc, key: Date.now() });
-            setTimeout(() => setSafeStarBurst(null), 950);
+            const burstTid = window.setTimeout(() => setSafeStarBurst(null), 950);
+            timersRef.current.push(burstTid);
           }
           if (outcome.capturedCount > 0) soundEngine.ludoCapture();
           if (outcome.nextState.winnerText) soundEngine.winFanfare();
@@ -225,23 +298,100 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
     syncOnline(fresh);
   };
 
-  const renderCellBackground = (r: number, c: number) => {
-    if (r >= 9 && c <= 5) return 'bg-rose-700/85';
-    if (r <= 5 && c <= 5) return 'bg-emerald-700/85';
-    if (r <= 5 && c >= 9) return 'bg-amber-600/85';
-    if (r >= 9 && c >= 9) return 'bg-blue-700/85';
+  // Resolve Active Board Theme + Calibrated 15x15 Grid Inset
+  const activeCustomBoard = useMemo(
+    () =>
+      boardThemeId.startsWith('custom:')
+        ? customBoards.find((b) => `custom:${b.id}` === boardThemeId) || null
+        : null,
+    [boardThemeId, customBoards]
+  );
+
+  const activeBuiltin = useMemo(
+    () => BUILTIN_LUDO_BOARDS.find((b) => b.id === boardThemeId) || BUILTIN_LUDO_BOARDS[0],
+    [boardThemeId]
+  );
+
+  const activePhotoUrl = activeCustomBoard ? activeCustomBoard.dataUrl : activeBuiltin.imageUrl;
+  const isPhotoBoard = Boolean(activePhotoUrl && !failedImages[activePhotoUrl]);
+
+  const gridInset: GridInsetBox = useMemo(() => {
+    if (activeCustomBoard && isPhotoBoard) {
+      const p = activeCustomBoard.insetPct;
+      return { left: p, top: p, width: 100 - p * 2, height: 100 - p * 2 };
+    }
+    if (isPhotoBoard) {
+      return activeBuiltin.inset;
+    }
+    return { left: 0, top: 0, width: 100, height: 100 };
+  }, [activeCustomBoard, activeBuiltin, isPhotoBoard]);
+
+  const handleSelectBoard = (id: LudoBoardThemeId) => {
+    soundEngine.uiClick();
+    setBoardThemeId(id);
+    saveSelectedLudoBoardId(id);
+    syncProfileUnlocks();
+    setShowThemeModal(false);
+  };
+
+  const handleCustomUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setUploadError('يرجى اختيار ملف صورة صالح (PNG, JPG, WebP).');
+      return;
+    }
+    try {
+      setUploadError(null);
+      const board = await processCustomLudoBoardFile(file, 10.5);
+      await upsertCustomLudoBoard(board);
+      setCustomBoards((prev) => [board, ...prev.filter((b) => b.id !== board.id)]);
+      const nextId: LudoBoardThemeId = `custom:${board.id}`;
+      setBoardThemeId(nextId);
+      saveSelectedLudoBoardId(nextId);
+      syncProfileUnlocks();
+      soundEngine.uiClick();
+    } catch {
+      setUploadError('تعذر تحميل الصورة، يرجى تجربة صورة مربعة أخرى.');
+    }
+  };
+
+  const handleCustomInsetChange = async (custom: CustomLudoBoard, nextInset: number) => {
+    const updated: CustomLudoBoard = { ...custom, insetPct: nextInset };
+    setCustomBoards((prev) => prev.map((b) => (b.id === custom.id ? updated : b)));
+    await upsertCustomLudoBoard(updated);
+  };
+
+  const handleDeleteCustom = async (id: string) => {
+    soundEngine.uiClick();
+    await deleteCustomLudoBoard(id);
+    setCustomBoards((prev) => prev.filter((b) => b.id !== id));
+    if (boardThemeId === `custom:${id}`) {
+      setBoardThemeId('classic');
+      saveSelectedLudoBoardId('classic');
+      syncProfileUnlocks();
+    }
+  };
+
+  // Classic Board Colors: Top-Left=Red, Top-Right=Green, Bottom-Right=Blue, Bottom-Left=Yellow
+  const renderClassicCellBg = (r: number, c: number) => {
+    if (r <= 5 && c <= 5) return 'bg-rose-700/90';
+    if (r <= 5 && c >= 9) return 'bg-emerald-700/90';
+    if (r >= 9 && c >= 9) return 'bg-blue-700/90';
+    if (r >= 9 && c <= 5) return 'bg-amber-500/90';
 
     if (r >= 6 && r <= 8 && c >= 6 && c <= 8) return 'bg-slate-900';
 
-    if (c === 7 && r >= 9 && r <= 13) return 'bg-rose-600';
-    if (r === 7 && c >= 1 && c <= 5) return 'bg-emerald-600';
-    if (c === 7 && r >= 1 && r <= 5) return 'bg-amber-500';
+    if (r === 7 && c >= 1 && c <= 5) return 'bg-rose-600';
+    if (c === 7 && r >= 1 && r <= 5) return 'bg-emerald-600';
     if (r === 7 && c >= 9 && c <= 13) return 'bg-blue-600';
+    if (c === 7 && r >= 9 && r <= 13) return 'bg-amber-500';
 
-    if (r === 13 && c === 6) return 'bg-rose-600';
-    if (r === 6 && c === 1) return 'bg-emerald-600';
-    if (r === 1 && c === 8) return 'bg-amber-500';
+    if (r === 6 && c === 1) return 'bg-rose-600';
+    if (r === 1 && c === 8) return 'bg-emerald-600';
     if (r === 8 && c === 13) return 'bg-blue-600';
+    if (r === 13 && c === 6) return 'bg-amber-500';
 
     return 'bg-[#F8F4EA]';
   };
@@ -263,12 +413,16 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
     isHopping: boolean;
   }[] = [];
 
-  const cellBuckets = new Map<string, { seat: number; tokenIdx: number; row: number; col: number; isHopping: boolean }[]>();
+  const cellBuckets = new Map<
+    string,
+    { seat: number; tokenIdx: number; row: number; col: number; isHopping: boolean }[]
+  >();
   for (const seat of state.activeSeats) {
     const arr = state.tokens[seat] || [];
     arr.forEach((prog, tokenIdx) => {
-      const isHopping =
-        Boolean(animatingToken && animatingToken.seat === seat && animatingToken.tokenIdx === tokenIdx);
+      const isHopping = Boolean(
+        animatingToken && animatingToken.seat === seat && animatingToken.tokenIdx === tokenIdx
+      );
       const activeProg = isHopping && animatingToken ? animatingToken.progress : prog;
       const [row, col] = getTokenGridCoord(seat, tokenIdx, activeProg);
       const key = `${row.toFixed(1)},${col.toFixed(1)}`;
@@ -280,8 +434,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
   for (const bucket of cellBuckets.values()) {
     const count = bucket.length;
     bucket.forEach((item, idx) => {
-      const isMovable =
-        item.seat === currentSeat && movableTokens.includes(item.tokenIdx);
+      const isMovable = item.seat === currentSeat && movableTokens.includes(item.tokenIdx);
       const angle = (idx / count) * Math.PI * 2;
       const spread = count > 1 ? 0.17 : 0;
       renderedTokens.push({
@@ -294,7 +447,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
     });
   }
 
-  // Team Totals for 2v2 Mode: Team 1 = Seats 0 (Ruby) + 2 (Amber); Team 2 = Seats 1 (Emerald) + 3 (Sapphire)
+  // Team Totals for 2v2 Mode: Team A = Seats 0 (Red) + 2 (Blue); Team B = Seats 1 (Green) + 3 (Yellow)
   const team1Home =
     (state.tokens[0]?.filter((p) => p === 56).length || 0) +
     (state.tokens[2]?.filter((p) => p === 56).length || 0);
@@ -310,46 +463,62 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
       onExit={onExit}
       onRestart={() => handleRestart(variant)}
       headerRightExtra={
-        config.mode !== 'online' ? (
+        <div className="flex items-center gap-1.5">
+          {/* "تغيير الأرض" Instant Board Theme Switcher Button */}
           <button
             type="button"
             onClick={() => {
               soundEngine.uiClick();
-              const nextVar: LudoVariant = variant === '2v2' ? '4p' : '2v2';
-              setVariant(nextVar);
-              handleRestart(nextVar);
+              setShowThemeModal(true);
             }}
-            aria-label="Toggle 2v2 Team Mode"
-            className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1.5 cursor-pointer"
+            aria-label="تغيير الأرض"
+            className="min-h-[44px] px-2.5 sm:px-3 rounded-xl border border-amber-400/35 bg-slate-900/75 backdrop-blur-md text-xs font-semibold text-amber-200 hover:bg-amber-500/15 flex items-center gap-1.5 cursor-pointer shadow-sm"
           >
-            <Users className="w-4 h-4 text-amber-300" />
-            <span>{variant === '2v2' ? '2v2 Teams' : variant === '2p' ? '2P' : '4P'}</span>
+            <Palette className="w-4 h-4 text-amber-300 shrink-0" />
+            <span className="whitespace-nowrap">تغيير الأرض</span>
           </button>
-        ) : undefined
+
+          {config.mode !== 'online' && (
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.uiClick();
+                const nextVar: LudoVariant = variant === '2v2' ? '4p' : '2v2';
+                setVariant(nextVar);
+                handleRestart(nextVar);
+              }}
+              aria-label="Toggle 2v2 Team Mode"
+              className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1.5 cursor-pointer"
+            >
+              <Users className="w-4 h-4 text-amber-300" />
+              <span>{variant === '2v2' ? '2v2 Teams' : variant === '2p' ? '2P' : '4P'}</span>
+            </button>
+          )}
+        </div>
       }
     >
       <div className="flex-1 min-h-0 flex flex-col items-center justify-between p-2 sm:p-3 gap-1.5 sm:gap-2 overflow-hidden">
         {/* 2v2 Team Alliance Banner */}
         {state.variant === '2v2' && (
           <div className="w-full max-w-2xl shrink-0 grid grid-cols-2 gap-2">
-            <div className="rounded-xl px-3 py-1 border border-amber-400/35 bg-gradient-to-r from-rose-950/60 to-amber-950/60 flex items-center justify-between">
+            <div className="rounded-xl px-3 py-1 border border-amber-400/35 bg-gradient-to-r from-rose-950/60 to-blue-950/60 flex items-center justify-between">
               <div className="flex items-center gap-1.5 min-w-0">
                 <span className="w-2.5 h-2.5 rounded-full bg-rose-500 border border-white/60" />
-                <span className="w-2.5 h-2.5 rounded-full bg-amber-500 border border-white/60 -ml-2" />
+                <span className="w-2.5 h-2.5 rounded-full bg-blue-500 border border-white/60 -ml-2" />
                 <span className="text-[11px] font-bold text-amber-100 truncate">
-                  Team A (Ruby + Amber)
+                  Team A (Red + Blue)
                 </span>
               </div>
               <span className="font-mono-tabular text-xs font-bold text-amber-300 shrink-0">
                 {team1Home}/8
               </span>
             </div>
-            <div className="rounded-xl px-3 py-1 border border-cyan-400/35 bg-gradient-to-r from-emerald-950/60 to-blue-950/60 flex items-center justify-between">
+            <div className="rounded-xl px-3 py-1 border border-cyan-400/35 bg-gradient-to-r from-emerald-950/60 to-amber-950/60 flex items-center justify-between">
               <div className="flex items-center gap-1.5 min-w-0">
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 border border-white/60" />
-                <span className="w-2.5 h-2.5 rounded-full bg-blue-500 border border-white/60 -ml-2" />
+                <span className="w-2.5 h-2.5 rounded-full bg-amber-400 border border-white/60 -ml-2" />
                 <span className="text-[11px] font-bold text-cyan-100 truncate">
-                  Team B (Emr + Saph)
+                  Team B (Green + Gold)
                 </span>
               </div>
               <span className="font-mono-tabular text-xs font-bold text-cyan-300 shrink-0">
@@ -377,7 +546,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
               >
                 <div className="min-w-0 flex items-center gap-2">
                   <span
-                    className="w-3.5 h-3.5 rounded-full shrink-0 border border-white/70"
+                    className="w-3.5 h-3.5 rounded-full shrink-0 border border-white/75"
                     style={{
                       background: `radial-gradient(circle at 30% 25%, #FFFFFF 0%, ${c.hex} 50%, ${c.darkHex} 100%)`,
                     }}
@@ -410,15 +579,51 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
           className="flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden"
         >
           <div
-            className="aspect-square rounded-2xl p-1.5 sm:p-2 relative shadow-2xl"
+            className="aspect-square rounded-2xl relative shadow-2xl overflow-hidden"
             style={{
               width: boardSize ? `${boardSize}px` : 'min(100%, 420px)',
               height: boardSize ? `${boardSize}px` : 'min(100%, 420px)',
-              background: 'linear-gradient(135deg, #E5C158 0%, #9E781E 50%, #D4AF37 100%)',
-              boxShadow: '0 18px 45px rgba(0,0,0,0.65)',
+              padding: isPhotoBoard ? '0px' : '6px',
+              background: isPhotoBoard
+                ? '#090D16'
+                : 'linear-gradient(135deg, #E5C158 0%, #9E781E 50%, #D4AF37 100%)',
+              boxShadow: '0 18px 45px rgba(0,0,0,0.7)',
+              border: `1.5px solid ${activeBuiltin.frameAccent}66`,
             }}
           >
-            <div className="w-full h-full rounded-xl overflow-hidden grid grid-cols-15 grid-rows-15 relative bg-slate-900 border border-amber-900/60">
+            {/* Luxury Photo Board Artwork Layer */}
+            {isPhotoBoard && activePhotoUrl && (
+              <img
+                src={activePhotoUrl}
+                alt={activeCustomBoard ? activeCustomBoard.name : activeBuiltin.nameEn}
+                draggable={false}
+                onError={() =>
+                  setFailedImages((prev) => ({ ...prev, [activePhotoUrl]: true }))
+                }
+                className="absolute inset-0 w-full h-full object-cover select-none pointer-events-none"
+              />
+            )}
+
+            {/* Pixel-Perfect Calibrated 15x15 Playable Grid Overlay */}
+            <div
+              className={`relative overflow-hidden grid grid-cols-15 grid-rows-15 ${
+                isPhotoBoard
+                  ? 'bg-transparent'
+                  : 'w-full h-full rounded-xl bg-slate-900 border border-amber-900/60'
+              }`}
+              style={
+                isPhotoBoard
+                  ? {
+                      position: 'absolute',
+                      left: `${gridInset.left}%`,
+                      top: `${gridInset.top}%`,
+                      width: `${gridInset.width}%`,
+                      height: `${gridInset.height}%`,
+                    }
+                  : undefined
+              }
+            >
+              {/* Classic Tiles OR Subtle Interactive Overlay for Photo Boards */}
               {Array.from({ length: 15 }).map((_, r) =>
                 Array.from({ length: 15 }).map((__, c) => {
                   const isYardInner =
@@ -428,16 +633,18 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
                     (r >= 10 && r <= 13 && c >= 10 && c <= 13);
                   const star = isStarCell(r, c);
                   const isBurst = safeStarBurst && safeStarBurst.row === r && safeStarBurst.col === c;
+
                   return (
                     <div
                       key={`${r}-${c}`}
-                      className={`relative border-[0.5px] border-slate-900/25 flex items-center justify-center ${renderCellBackground(
-                        r,
-                        c
-                      )}`}
+                      className={`relative flex items-center justify-center ${
+                        isPhotoBoard
+                          ? 'bg-transparent'
+                          : `border-[0.5px] border-slate-900/25 ${renderClassicCellBg(r, c)}`
+                      }`}
                     >
-                      {isYardInner && <div className="w-full h-full bg-white/90" />}
-                      {star && (
+                      {!isPhotoBoard && isYardInner && <div className="w-full h-full bg-white/90" />}
+                      {!isPhotoBoard && star && (
                         <>
                           <span className="absolute inset-1 rounded-full bg-amber-400/20 animate-pulse pointer-events-none" />
                           <Star className="w-3/5 h-3/5 text-amber-500 fill-amber-300/60 drop-shadow-[0_0_4px_rgba(245,158,11,0.7)] animate-[spin_14s_linear_infinite]" />
@@ -454,42 +661,45 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
                 })
               )}
 
-              {/* Corner Yard Token Rings */}
-              {[0, 1, 2, 3].map((seat) =>
-                YARD_SLOTS[seat].map(([yr, yc], idx) => (
-                  <div
-                    key={`ring-${seat}-${idx}`}
-                    className="absolute pointer-events-none rounded-full border-2 border-slate-400/55 bg-slate-200/80 shadow-inner"
-                    style={{
-                      left: `${((yc + 0.5) / 15) * 100}%`,
-                      top: `${((yr + 0.5) / 15) * 100}%`,
-                      width: `${(1.15 / 15) * 100}%`,
-                      height: `${(1.15 / 15) * 100}%`,
-                      transform: 'translate(-50%, -50%)',
-                    }}
-                  />
-                ))
+              {/* Classic Corner Yard Token Rings (photo boards already feature sculpted sockets) */}
+              {!isPhotoBoard &&
+                [0, 1, 2, 3].map((seat) =>
+                  YARD_SLOTS[seat].map(([yr, yc], idx) => (
+                    <div
+                      key={`ring-${seat}-${idx}`}
+                      className="absolute pointer-events-none rounded-full border-2 border-slate-400/55 bg-slate-200/85 shadow-inner"
+                      style={{
+                        left: `${((yc + 0.5) / 15) * 100}%`,
+                        top: `${((yr + 0.5) / 15) * 100}%`,
+                        width: `${(1.12 / 15) * 100}%`,
+                        height: `${(1.12 / 15) * 100}%`,
+                        transform: 'translate(-50%, -50%)',
+                      }}
+                    />
+                  ))
+                )}
+
+              {/* Classic Center 3x3 Home Goal Triangles (Top-Left=Red left, Top=Green, Right=Blue, Bottom=Yellow) */}
+              {!isPhotoBoard && (
+                <svg
+                  viewBox="0 0 100 100"
+                  className="absolute pointer-events-none"
+                  style={{
+                    left: '40%',
+                    top: '40%',
+                    width: '20%',
+                    height: '20%',
+                  }}
+                >
+                  <polygon points="0,0 50,50 0,100" fill="#DC2626" stroke="#D4AF37" strokeWidth="1.5" />
+                  <polygon points="0,0 100,0 50,50" fill="#059669" stroke="#D4AF37" strokeWidth="1.5" />
+                  <polygon points="100,0 100,100 50,50" fill="#2563EB" stroke="#D4AF37" strokeWidth="1.5" />
+                  <polygon points="0,100 100,100 50,50" fill="#EAB308" stroke="#D4AF37" strokeWidth="1.5" />
+                  <circle cx="50" cy="50" r="14" fill="#0B1120" stroke="#FDE68A" strokeWidth="2" />
+                </svg>
               )}
 
-              {/* Center 3x3 Home Goal Triangles */}
-              <svg
-                viewBox="0 0 100 100"
-                className="absolute pointer-events-none"
-                style={{
-                  left: '40%',
-                  top: '40%',
-                  width: '20%',
-                  height: '20%',
-                }}
-              >
-                <polygon points="0,0 50,50 0,100" fill="#059669" stroke="#D4AF37" strokeWidth="1.5" />
-                <polygon points="0,0 100,0 50,50" fill="#D97706" stroke="#D4AF37" strokeWidth="1.5" />
-                <polygon points="100,0 100,100 50,50" fill="#2563EB" stroke="#D4AF37" strokeWidth="1.5" />
-                <polygon points="0,100 100,100 50,50" fill="#DC2626" stroke="#D4AF37" strokeWidth="1.5" />
-                <circle cx="50" cy="50" r="14" fill="#0B1120" stroke="#FDE68A" strokeWidth="2" />
-              </svg>
-
-              {/* Glossy 3D Sculpted Pawn Tokens */}
+              {/* High-Contrast Glossy 3D Sculpted Pawn Tokens */}
               {renderedTokens.map((t) => {
                 const c = COLOR_STYLES[t.seat];
                 return (
@@ -505,32 +715,35 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
                     style={{
                       left: `${((t.col + 0.5 + t.offsetX) / 15) * 100}%`,
                       top: `${((t.row + 0.5 + t.offsetY) / 15) * 100}%`,
-                      width: `${(0.95 / 15) * 100 * t.scale}%`,
-                      height: `${(0.95 / 15) * 100 * t.scale}%`,
-                      transform: `translate(-50%, -50%) scale(${t.isHopping ? 1.24 : 1})`,
+                      width: `${(0.98 / 15) * 100 * t.scale}%`,
+                      height: `${(0.98 / 15) * 100 * t.scale}%`,
+                      transform: `translate(-50%, -50%) scale(${t.isHopping ? 1.26 : 1})`,
                     }}
                   >
                     {t.isMovable && (
-                      <span className="absolute -inset-1 rounded-full border-2 border-amber-300 animate-ping opacity-75 pointer-events-none" />
+                      <span className="absolute -inset-1.5 rounded-full border-2 border-amber-300 shadow-[0_0_12px_#FBBF24] animate-ping opacity-80 pointer-events-none" />
                     )}
-                    {/* 3D Glossy Pawn Pedestal & Dome */}
+                    {/* 3D Glossy Pawn Pedestal with Crisp Metallic Rim & Drop Shadow */}
                     <span
                       className="w-full h-full rounded-full relative flex items-center justify-center"
                       style={{
-                        background: `radial-gradient(circle at 30% 25%, #FFFFFF 0%, ${c.lightHex} 18%, ${c.hex} 54%, ${c.darkHex} 100%)`,
-                        border: t.isMovable ? '2px solid #FDE68A' : '1.5px solid rgba(255,255,255,0.85)',
+                        background: `radial-gradient(circle at 28% 24%, #FFFFFF 0%, ${c.lightHex} 18%, ${c.hex} 54%, ${c.darkHex} 100%)`,
+                        border: t.isMovable
+                          ? '2px solid #FDE047'
+                          : `2px solid ${c.rimHex}`,
                         boxShadow: t.isMovable
-                          ? '0 0 14px #FBBF24, 0 5px 8px rgba(0,0,0,0.65), inset 0 -3px 4px rgba(0,0,0,0.45)'
-                          : '0 4px 7px rgba(0,0,0,0.6), inset 0 -3px 4px rgba(0,0,0,0.45)',
+                          ? '0 0 16px #FBBF24, 0 6px 10px rgba(0,0,0,0.88), 0 0 0 1.5px rgba(2,6,23,0.75), inset 0 -3px 4px rgba(0,0,0,0.5)'
+                          : '0 5px 10px rgba(0,0,0,0.85), 0 0 0 1.5px rgba(2,6,23,0.75), inset 0 -3px 4px rgba(0,0,0,0.48)',
                       }}
                     >
-                      {/* Inner 3D Pawn Knob */}
+                      {/* Inner 3D Jewel Crown Cap */}
                       <span
                         className="w-[54%] h-[54%] rounded-full"
                         style={{
-                          background: `radial-gradient(circle at 32% 28%, #FFFFFF 0%, ${c.lightHex} 30%, ${c.hex} 85%)`,
-                          boxShadow: '0 2px 3px rgba(0,0,0,0.5), inset 0 1px 1px rgba(255,255,255,0.85)',
-                          border: '1px solid rgba(255,255,255,0.6)',
+                          background: `radial-gradient(circle at 30% 25%, #FFFFFF 0%, ${c.lightHex} 32%, ${c.hex} 88%)`,
+                          boxShadow:
+                            '0 2px 4px rgba(0,0,0,0.6), inset 0 1px 1.5px rgba(255,255,255,0.9)',
+                          border: '1px solid rgba(255,255,255,0.75)',
                         }}
                       />
                     </span>
@@ -570,6 +783,200 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
           </div>
         </div>
       </div>
+
+      {/* "تغيير الأرض" Interactive Board Theme Switcher Modal */}
+      {showThemeModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-3 sm:p-4">
+          <div className="glass-panel rounded-2xl w-full max-w-xl max-h-[88dvh] flex flex-col overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-amber-400/15 flex items-center justify-between gap-2 shrink-0">
+              <div>
+                <h3 className="font-display text-base sm:text-lg font-bold text-amber-100">
+                  تغيير الأرض · Board Themes
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Switch Ludo boards anytime without interrupting your match
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowThemeModal(false)}
+                aria-label="Close Board Selector"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/5 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3.5 sm:p-4 space-y-3 overflow-y-auto custom-scroll">
+              <div className="grid grid-cols-2 gap-2.5">
+                {BUILTIN_LUDO_BOARDS.map((preset) => {
+                  const selected = boardThemeId === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => handleSelectBoard(preset.id)}
+                      className={`rounded-xl p-2 border text-left transition flex flex-col gap-2 cursor-pointer ${
+                        selected
+                          ? 'bg-amber-500/15 border-amber-400 shadow-[0_0_18px_rgba(251,191,36,0.22)]'
+                          : 'bg-slate-900/75 border-slate-800 hover:border-slate-600'
+                      }`}
+                    >
+                      <div className="w-full aspect-square rounded-lg overflow-hidden relative border border-white/10 bg-slate-950">
+                        {preset.imageUrl ? (
+                          <img
+                            src={preset.imageUrl}
+                            alt={preset.nameEn}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          /* Miniature Classic Ludo Club Preview */
+                          <div className="w-full h-full p-1 bg-amber-500/80">
+                            <div className="w-full h-full bg-[#F8F4EA] rounded grid grid-cols-3 grid-rows-3">
+                              <div className="bg-rose-600 border border-slate-900/20" />
+                              <div className="bg-[#F8F4EA] flex justify-center">
+                                <div className="w-1/3 h-full bg-emerald-600" />
+                              </div>
+                              <div className="bg-emerald-600 border border-slate-900/20" />
+                              <div className="bg-[#F8F4EA] flex items-center">
+                                <div className="w-full h-1/3 bg-rose-600" />
+                              </div>
+                              <div className="bg-slate-900" />
+                              <div className="bg-[#F8F4EA] flex items-center">
+                                <div className="w-full h-1/3 bg-blue-600" />
+                              </div>
+                              <div className="bg-amber-400 border border-slate-900/20" />
+                              <div className="bg-[#F8F4EA] flex justify-center">
+                                <div className="w-1/3 h-full bg-amber-400" />
+                              </div>
+                              <div className="bg-blue-600 border border-slate-900/20" />
+                            </div>
+                          </div>
+                        )}
+                        {selected && (
+                          <span className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-amber-400 text-slate-950 flex items-center justify-center shadow">
+                            <Check className="w-3.5 h-3.5 stroke-[3]" />
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="min-w-0">
+                        <div className="text-xs sm:text-sm font-bold text-amber-100 truncate">
+                          {preset.nameAr}
+                        </div>
+                        <div className="text-[10px] text-slate-300 truncate">{preset.nameEn}</div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Custom Uploaded Boards from IndexedDB */}
+              {customBoards.length > 0 && (
+                <div className="space-y-2 pt-1">
+                  <div className="text-xs font-semibold text-slate-300">
+                    Custom Uploaded Boards · لوحاتك المخصصة
+                  </div>
+                  {customBoards.map((cb) => {
+                    const cid: LudoBoardThemeId = `custom:${cb.id}`;
+                    const selected = boardThemeId === cid;
+                    return (
+                      <div
+                        key={cb.id}
+                        className={`rounded-xl p-2.5 border space-y-2 ${
+                          selected
+                            ? 'bg-amber-500/15 border-amber-400'
+                            : 'bg-slate-900/75 border-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => handleSelectBoard(cid)}
+                            className="flex-1 min-w-0 flex items-center gap-3 text-left cursor-pointer"
+                          >
+                            <div className="w-12 h-12 rounded-lg overflow-hidden relative shrink-0 border border-amber-400/40">
+                              <img
+                                src={cb.dataUrl}
+                                alt={cb.name}
+                                className="w-full h-full object-cover"
+                              />
+                              <div
+                                className="absolute border border-amber-300/80 pointer-events-none"
+                                style={{
+                                  left: `${cb.insetPct}%`,
+                                  top: `${cb.insetPct}%`,
+                                  width: `${100 - cb.insetPct * 2}%`,
+                                  height: `${100 - cb.insetPct * 2}%`,
+                                }}
+                              />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs sm:text-sm font-bold text-slate-100 truncate">
+                                {cb.name}
+                              </div>
+                              <div className="text-[10px] text-slate-400 font-mono-tabular">
+                                Grid Inset: {cb.insetPct.toFixed(1)}%
+                              </div>
+                            </div>
+                            {selected && <Check className="w-4 h-4 text-amber-300 shrink-0" />}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteCustom(cb.id)}
+                            aria-label={`Delete ${cb.name}`}
+                            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg text-rose-400 hover:bg-rose-500/15 cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+
+                        {/* Subtle Grid Inset Calibration Slider for Custom Uploads */}
+                        <div className="flex items-center gap-2 pt-1 border-t border-white/5">
+                          <SlidersHorizontal className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                          <span className="text-[10px] text-slate-300 shrink-0">Calibrate Grid:</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={18}
+                            step={0.2}
+                            value={cb.insetPct}
+                            onChange={(e) => handleCustomInsetChange(cb, Number(e.target.value))}
+                            className="flex-1 accent-amber-400 cursor-pointer"
+                          />
+                          <span className="text-[10px] font-mono-tabular text-amber-200 w-9 text-right">
+                            {cb.insetPct.toFixed(1)}%
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {uploadError && <p className="text-xs text-rose-400 px-1">{uploadError}</p>}
+
+              {/* + إضافة أرضية بصورة (Upload Custom Square Ludo Board) */}
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleCustomUpload}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="w-full min-h-[48px] rounded-xl border border-dashed border-amber-400/50 bg-amber-500/10 hover:bg-amber-500/20 text-amber-200 text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition"
+              >
+                <ImagePlus className="w-4 h-4 shrink-0" />
+                <span>+ إضافة أرضية بصورة · Upload Custom Board</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Winner Modal */}
       {state.winnerText && (

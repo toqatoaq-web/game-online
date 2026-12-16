@@ -5,6 +5,8 @@ interface Props {
   usedIndices?: number[];
   rolling?: boolean;
   size?: 'sm' | 'md';
+  selectedDieIndex?: number | null;
+  onSelectDie?: (dieIndex: number) => void;
 }
 
 const PIP_POSITIONS: Record<number, [number, number][]> = {
@@ -96,13 +98,15 @@ export const TumblingDice: React.FC<Props> = ({
   usedIndices = [],
   rolling = false,
   size = 'md',
+  selectedDieIndex = null,
+  onSelectDie,
 }) => {
-  const sizePx = size === 'sm' ? 34 : 42;
+  const sizePx = size === 'sm' ? 32 : 40;
   const half = sizePx / 2;
 
-  const [tumbleAngles, setTumbleAngles] = useState<{ rx: number; ry: number; rz: number; ty: number }[]>(
-    []
-  );
+  const [tumbleAngles, setTumbleAngles] = useState<
+    { rx: number; ry: number; rz: number; ty: number }[]
+  >([]);
 
   useEffect(() => {
     if (!rolling) return;
@@ -135,9 +139,11 @@ export const TumblingDice: React.FC<Props> = ({
   }, [rolling, dice]);
 
   return (
-    <div className="flex items-center gap-2.5" style={{ perspective: '420px' }}>
+    <div className="flex items-center gap-1.5" style={{ perspective: '420px' }}>
       {dice.map((val, idx) => {
         const isUsed = usedIndices.includes(idx);
+        const isPriority = !isUsed && !rolling && selectedDieIndex === idx;
+        const canToggle = Boolean(onSelectDie) && !isUsed && !rolling;
         const target = FACE_ORIENTATIONS[val] || FACE_ORIENTATIONS[1];
         const dyn = rolling && tumbleAngles[idx] ? tumbleAngles[idx] : null;
         const rx = dyn ? dyn.rx : target.rx;
@@ -145,11 +151,10 @@ export const TumblingDice: React.FC<Props> = ({
         const rz = dyn ? dyn.rz : 0;
         const ty = dyn ? dyn.ty : 0;
 
-        return (
+        const cube = (
           <div
-            key={`${idx}-${dice.length}`}
-            className={`relative transition-opacity duration-200 ${
-              isUsed ? 'opacity-30 scale-90' : 'opacity-100 scale-100'
+            className={`relative transition-all duration-200 ${
+              isUsed ? 'opacity-30 scale-90' : isPriority ? 'opacity-100 scale-105' : 'opacity-95'
             }`}
             style={{ width: sizePx, height: sizePx }}
           >
@@ -176,6 +181,39 @@ export const TumblingDice: React.FC<Props> = ({
               <DiceFace val={2} sizePx={sizePx} transform={`rotateX(90deg) translateZ(${half}px)`} />
               <DiceFace val={5} sizePx={sizePx} transform={`rotateX(-90deg) translateZ(${half}px)`} />
             </div>
+          </div>
+        );
+
+        if (onSelectDie) {
+          return (
+            <button
+              key={`${idx}-${dice.length}`}
+              type="button"
+              disabled={!canToggle}
+              onClick={() => canToggle && onSelectDie(idx)}
+              aria-label={`Die ${idx + 1}: ${val}${isPriority ? ' (Active Priority)' : ''}`}
+              title={canToggle ? `Prioritize Die ${idx + 1} (${val})` : undefined}
+              className={`min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center relative transition ${
+                isPriority
+                  ? 'ring-2 ring-amber-300 bg-amber-400/15 shadow-[0_0_12px_rgba(251,191,36,0.55)] cursor-pointer'
+                  : canToggle
+                  ? 'hover:bg-white/10 cursor-pointer'
+                  : 'cursor-default'
+              }`}
+            >
+              {cube}
+              {isPriority && (
+                <span className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-amber-400 text-slate-950 text-[8px] font-bold flex items-center justify-center shadow">
+                  1st
+                </span>
+              )}
+            </button>
+          );
+        }
+
+        return (
+          <div key={`${idx}-${dice.length}`} className="flex items-center justify-center">
+            {cube}
           </div>
         );
       })}

@@ -2,8 +2,12 @@ import { AIDifficulty, LudoVariant } from '../../types/game';
 
 export type LudoSeatColor = 'red' | 'green' | 'yellow' | 'blue';
 
-export const SEAT_COLORS: LudoSeatColor[] = ['red', 'green', 'yellow', 'blue'];
-export const SEAT_START_OFFSETS = [0, 13, 26, 39];
+export const SEAT_COLORS: LudoSeatColor[] = ['red', 'green', 'blue', 'yellow'];
+// Seat 0 = Red (Top-Left, starts at [6,1] = 13)
+// Seat 1 = Green (Top-Right, starts at [1,8] = 26)
+// Seat 2 = Blue (Bottom-Right, starts at [8,13] = 39)
+// Seat 3 = Yellow (Bottom-Left, starts at [13,6] = 0)
+export const SEAT_START_OFFSETS = [13, 26, 39, 0];
 export const SAFE_TRACK_INDICES = new Set([0, 8, 13, 21, 26, 34, 39, 47]);
 
 // 52 outer track [row, col] coordinates on a 15x15 grid
@@ -23,19 +27,20 @@ export const OUTER_TRACK: [number, number][] = [
   [14, 6],
 ];
 
-// Home stretch (progress 51..55) + center (56)
+// Home stretch (progress 51..55) + center goal triangle (56)
 export const HOME_PATHS: Record<number, [number, number][]> = {
-  0: [[13, 7], [12, 7], [11, 7], [10, 7], [9, 7], [7.6, 7]],
-  1: [[7, 1], [7, 2], [7, 3], [7, 4], [7, 5], [7, 6.4]],
-  2: [[1, 7], [2, 7], [3, 7], [4, 7], [5, 7], [6.4, 7]],
-  3: [[7, 13], [7, 12], [7, 11], [7, 10], [7, 9], [7, 7.6]],
+  0: [[7, 1], [7, 2], [7, 3], [7, 4], [7, 5], [7, 6.35]],       // Red (Top-Left -> Left arm)
+  1: [[1, 7], [2, 7], [3, 7], [4, 7], [5, 7], [6.35, 7]],       // Green (Top-Right -> Top arm)
+  2: [[7, 13], [7, 12], [7, 11], [7, 10], [7, 9], [7, 7.65]],   // Blue (Bottom-Right -> Right arm)
+  3: [[13, 7], [12, 7], [11, 7], [10, 7], [9, 7], [7.65, 7]],   // Yellow (Bottom-Left -> Bottom arm)
 };
 
+// Calibrated to match circular corner sockets on all 15x15 Ludo boards (center +/- 1.2 cells)
 export const YARD_SLOTS: Record<number, [number, number][]> = {
-  0: [[10.5, 1.5], [10.5, 3.5], [12.5, 1.5], [12.5, 3.5]],
-  1: [[1.5, 1.5], [1.5, 3.5], [3.5, 1.5], [3.5, 3.5]],
-  2: [[1.5, 10.5], [1.5, 12.5], [3.5, 10.5], [3.5, 12.5]],
-  3: [[10.5, 10.5], [10.5, 12.5], [12.5, 10.5], [12.5, 12.5]],
+  0: [[1.3, 1.3], [1.3, 3.7], [3.7, 1.3], [3.7, 3.7]],         // Top-Left Red
+  1: [[1.3, 10.3], [1.3, 12.7], [3.7, 10.3], [3.7, 12.7]],     // Top-Right Green
+  2: [[10.3, 10.3], [10.3, 12.7], [12.7, 10.3], [12.7, 12.7]], // Bottom-Right Blue
+  3: [[10.3, 1.3], [10.3, 3.7], [12.7, 1.3], [12.7, 3.7]],     // Bottom-Left Yellow
 };
 
 export interface LudoState {
@@ -104,7 +109,7 @@ export function getGlobalTrackIndex(seat: number, progress: number): number | nu
 export function areTeammates(variant: LudoVariant, seatA: number, seatB: number): boolean {
   if (seatA === seatB) return true;
   if (variant !== '2v2') return false;
-  return seatA % 2 === seatB % 2; // Red(0)+Yellow(2) vs Green(1)+Blue(3)
+  return seatA % 2 === seatB % 2; // Red(0)+Blue(2) vs Green(1)+Yellow(3)
 }
 
 export function getMovableTokenIndices(state: LudoState): number[] {

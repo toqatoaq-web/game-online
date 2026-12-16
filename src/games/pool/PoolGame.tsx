@@ -1,12 +1,26 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Crosshair, Lock, Palette, Sparkles, Trophy } from 'lucide-react';
+import {
+  ArrowLeft,
+  Crosshair,
+  Lock,
+  Palette,
+  RotateCcw,
+  Sparkles,
+  Trophy,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { GameLaunchConfig, RoomData } from '../../types/game';
 import { GameShell } from '../../components/GameShell';
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
 import { subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { awardMatchXp, syncProfileUnlocks } from '../../services/playerProfileService';
 import {
   CUE_ARMORY,
+  CUE_SPRITE_METRICS,
+  getCuePreviewDataUrl,
+  getCueSprite,
   isCueUnlocked,
   loadEquippedCueId,
   loadPoolCareerStats,
@@ -62,13 +76,42 @@ function createInitialMatchState(names: string[]): PoolMatchState {
   };
 }
 
+function mapClientToLocal(
+  el: HTMLElement,
+  clientX: number,
+  clientY: number,
+  isRotated90: boolean
+): { x: number; y: number; w: number; h: number } {
+  const rect = el.getBoundingClientRect();
+  if (!isRotated90) {
+    return {
+      x: clientX - rect.left,
+      y: clientY - rect.top,
+      w: rect.width,
+      h: rect.height,
+    };
+  }
+  // Rotated +90deg clockwise around center:
+  // Physical +Y (top -> bottom) aligns with Local +X (0 -> clientWidth)
+  // Physical -X (right -> left) aligns with Local +Y (0 -> clientHeight)
+  const localW = el.clientWidth || rect.height;
+  const localH = el.clientHeight || rect.width;
+  const normX = rect.height > 0 ? (clientY - rect.top) / rect.height : 0;
+  const normY = rect.width > 0 ? (rect.right - clientX) / rect.width : 0;
+  return {
+    x: normX * localW,
+    y: normY * localH,
+    w: localW,
+    h: localH,
+  };
+}
+
 function drawWoodGrainRails(ctx: CanvasRenderingContext2D) {
   ctx.save();
   ctx.beginPath();
   ctx.roundRect(0, 0, FULL_W, FULL_H, 28);
   ctx.clip();
 
-  // Base rich mahogany gradient
   const railGrad = ctx.createLinearGradient(0, 0, FULL_W, FULL_H);
   railGrad.addColorStop(0, '#62311A');
   railGrad.addColorStop(0.35, '#472110');
@@ -77,7 +120,6 @@ function drawWoodGrainRails(ctx: CanvasRenderingContext2D) {
   ctx.fillStyle = railGrad;
   ctx.fillRect(0, 0, FULL_W, FULL_H);
 
-  // Procedural subtle mahogany wood-grain striations
   ctx.lineWidth = 1.4;
   for (let i = 0; i < 42; i++) {
     const y = (i / 42) * FULL_H;
@@ -95,7 +137,6 @@ function drawWoodGrainRails(ctx: CanvasRenderingContext2D) {
     ctx.stroke();
   }
 
-  // Subtle vertical grain along short rails
   ctx.lineWidth = 1.1;
   for (let j = 0; j < 18; j++) {
     const x = j < 9 ? (j / 9) * RAIL_PAD : FULL_W - ((j - 9) / 9) * RAIL_PAD;
@@ -106,7 +147,6 @@ function drawWoodGrainRails(ctx: CanvasRenderingContext2D) {
     ctx.stroke();
   }
 
-  // Rail highlight bevel + outer brass inlay
   ctx.strokeStyle = 'rgba(255, 224, 178, 0.14)';
   ctx.lineWidth = 3;
   ctx.beginPath();
@@ -126,7 +166,6 @@ function drawDiamondSight(ctx: CanvasRenderingContext2D, cx: number, cy: number,
   const rx = horizontal ? 6 : 3.6;
   const ry = horizontal ? 3.6 : 6;
 
-  // Recessed dark border
   ctx.fillStyle = '#1E0D05';
   ctx.beginPath();
   ctx.moveTo(cx, cy - ry - 1.2);
@@ -136,7 +175,6 @@ function drawDiamondSight(ctx: CanvasRenderingContext2D, cx: number, cy: number,
   ctx.closePath();
   ctx.fill();
 
-  // Mother-of-pearl & brushed gold diamond inlay
   const grad = ctx.createLinearGradient(cx - rx, cy - ry, cx + rx, cy + ry);
   grad.addColorStop(0, '#FFF8DC');
   grad.addColorStop(0.5, '#E5C158');
@@ -168,7 +206,6 @@ function drawGlossyPoolBall(
   ctx.save();
   ctx.globalAlpha = alpha;
 
-  // Contact & directional drop shadow
   ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
   ctx.beginPath();
   ctx.ellipse(x + 3.2 * scale, y + 4.2 * scale, r, r * 0.9, 0, 0, Math.PI * 2);
@@ -176,14 +213,12 @@ function drawGlossyPoolBall(
 
   const color = BALL_COLORS[id] || '#FFFFFF';
 
-  // Clip sphere surface
   ctx.save();
   ctx.beginPath();
   ctx.arc(x, y, r, 0, Math.PI * 2);
   ctx.clip();
 
   if (id === 0) {
-    // Cue ball ivory base
     const cueGrad = ctx.createRadialGradient(x - r * 0.3, y - r * 0.3, r * 0.1, x, y, r);
     cueGrad.addColorStop(0, '#FFFFFF');
     cueGrad.addColorStop(0.7, '#E8EDF5');
@@ -191,7 +226,6 @@ function drawGlossyPoolBall(
     ctx.fillStyle = cueGrad;
     ctx.fillRect(x - r, y - r, r * 2, r * 2);
 
-    // Subtle rolling reference dot + live English dot
     if (spinDot && (Math.abs(spinDot.x) > 0.05 || Math.abs(spinDot.y) > 0.05)) {
       ctx.fillStyle = '#E11D48';
       ctx.beginPath();
@@ -205,7 +239,6 @@ function drawGlossyPoolBall(
       ctx.fill();
     }
   } else if (id >= 9) {
-    // Striped balls 9..15 with rolling band orientation
     ctx.fillStyle = '#F8FAFC';
     ctx.fillRect(x - r, y - r, r * 2, r * 2);
 
@@ -217,16 +250,12 @@ function drawGlossyPoolBall(
     ctx.fillRect(-r * 1.2, bandShift - r * 0.54, r * 2.4, r * 1.08);
     ctx.restore();
   } else {
-    // Solid balls 1..8
     ctx.fillStyle = color;
     ctx.fillRect(x - r, y - r, r * 2, r * 2);
   }
 
-  // Rotating 3D-projected Number Medallion for balls 1..15
   if (id !== 0) {
-    // Spherical phase wraps smoothly across front face of the ball
     const wrapped = ((spinAngle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
-    // Map wrapped angle so medallion smoothly passes across front hemisphere
     const frontSin = Math.sin(wrapped);
     const frontCos = Math.cos(wrapped);
     const offsetMag = frontSin * r * 0.48;
@@ -242,7 +271,6 @@ function drawGlossyPoolBall(
       ctx.scale(foreshorten, 1);
       ctx.rotate(-rollHeading);
 
-      // Ivory number circle
       ctx.fillStyle = '#FFFDF9';
       ctx.beginPath();
       ctx.arc(0, 0, medRadius, 0, Math.PI * 2);
@@ -252,7 +280,6 @@ function drawGlossyPoolBall(
       ctx.lineWidth = 0.7;
       ctx.stroke();
 
-      // Rotating ball number text
       ctx.rotate(rollHeading * 0.35 + spinAngle * 0.22);
       ctx.fillStyle = '#0F172A';
       ctx.font = `bold ${Math.max(5, 7.6 * scale)}px sans-serif`;
@@ -263,7 +290,6 @@ function drawGlossyPoolBall(
     }
   }
 
-  // Spherical ambient shading & lower-right bounce rim light
   const shadeGrad = ctx.createRadialGradient(
     x - r * 0.34,
     y - r * 0.34,
@@ -279,14 +305,12 @@ function drawGlossyPoolBall(
   ctx.fillStyle = shadeGrad;
   ctx.fillRect(x - r, y - r, r * 2, r * 2);
 
-  // Subtle green/blue felt rim bounce on lower-right
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
   ctx.lineWidth = 1.1 * scale;
   ctx.beginPath();
   ctx.arc(x, y, r - 0.6 * scale, 0.25, Math.PI * 0.48);
   ctx.stroke();
 
-  // Crisp glossy studio softbox specular highlight
   ctx.save();
   ctx.translate(x - r * 0.36, y - r * 0.36);
   ctx.rotate(-Math.PI / 4);
@@ -300,14 +324,13 @@ function drawGlossyPoolBall(
   ctx.fill();
   ctx.restore();
 
-  // Tiny pinpoint sparkle dot
   ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
   ctx.beginPath();
   ctx.arc(x - r * 0.42, y - r * 0.42, Math.max(0.9, 1.5 * scale), 0, Math.PI * 2);
   ctx.fill();
 
-  ctx.restore(); // end clip
-  ctx.restore(); // end alpha
+  ctx.restore();
+  ctx.restore();
 }
 
 export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
@@ -325,23 +348,45 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
   const [showArmory, setShowArmory] = useState(false);
   const [showSpinPad, setShowSpinPad] = useState(false);
   const [spin, setSpin] = useState<SpinOffset>({ x: 0, y: 0 });
-  const [aimAngle, setAimAngle] = useState<number>(0);
-  const [pullPower, setPullPower] = useState<number>(0); // 0..1 while pulling
   const [isShooting, setIsShooting] = useState<boolean>(false);
   const [shotTimeLeft, setShotTimeLeft] = useState<number>(selectedCue.shotTimerSec);
+  const [muted, setMuted] = useState<boolean>(() => soundEngine.isMuted());
 
+  // Automatic Portrait -> CSS 90deg Landscape Fallback detection
+  const [isPortraitFallback, setIsPortraitFallback] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerHeight > window.innerWidth : false
+  );
+
+  // DOM element refs for native zero-React-render pointer pipeline
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wheelElRef = useRef<HTMLDivElement | null>(null);
+  const wheelTicksRef = useRef<HTMLDivElement | null>(null);
+  const aimDegRef = useRef<HTMLSpanElement | null>(null);
+  const powerElRef = useRef<HTMLDivElement | null>(null);
+  const powerFillRef = useRef<HTMLDivElement | null>(null);
+  const powerPctRef = useRef<HTMLSpanElement | null>(null);
+  const spinPadElRef = useRef<HTMLDivElement | null>(null);
+  const spinPadDotRef = useRef<HTMLDivElement | null>(null);
+  const spinBtnDotRef = useRef<HTMLSpanElement | null>(null);
   const { ref: containerRef, width: wrapW, height: wrapH } = useElementSize<HTMLDivElement>();
 
-  // Mutable simulation refs for smooth 60fps canvas animation
+  // Mutable 60/120 FPS state refs (never trigger React re-renders during drag)
   const simBallsRef = useRef<PoolBall[]>(match.balls.map((b) => ({ ...b })));
   const droppingBallsRef = useRef<PocketDropAnim[]>([]);
   const isSimulatingRef = useRef<boolean>(false);
   const aimAngleRef = useRef<number>(0);
+  const targetAimAngleRef = useRef<number>(0);
+  const aimLerpFactorRef = useRef<number>(0.85);
+  const lastDisplayedDegRef = useRef<number>(-1);
   const pullPowerRef = useRef<number>(0);
   const spinRef = useRef<SpinOffset>({ x: 0, y: 0 });
   const matchRef = useRef<PoolMatchState>(match);
   const careerStatsRef = useRef<PoolCareerStats>(careerStats);
+  const selectedCueRef = useRef<CueStickSpec>(selectedCue);
+  const feltThemeRef = useRef<FeltTheme>(feltTheme);
+  const isPortraitFallbackRef = useRef<boolean>(isPortraitFallback);
+  const isHumanTurnRef = useRef<boolean>(false);
+
   const shotRecordRef = useRef<ShotRecord>({
     firstHitBallId: null,
     pocketedBallIds: [],
@@ -353,14 +398,26 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
     english: 0,
     appliedAfterFirstHit: false,
   });
-  const draggingCueBallRef = useRef<boolean>(false);
-  const draggingAimRef = useRef<boolean>(false);
-  const fineWheelLastYRef = useRef<number | null>(null);
-  const powerPullStartYRef = useRef<number | null>(null);
 
-  matchRef.current = match;
-  spinRef.current = spin;
-  careerStatsRef.current = careerStats;
+  const pointerStateRef = useRef<{
+    canvasPointerId: number | null;
+    draggingCueBall: boolean;
+    draggingAim: boolean;
+    wheelPointerId: number | null;
+    wheelLastLocalY: number;
+    powerPointerId: number | null;
+    powerStartLocalY: number;
+    spinPointerId: number | null;
+  }>({
+    canvasPointerId: null,
+    draggingCueBall: false,
+    draggingAim: false,
+    wheelPointerId: null,
+    wheelLastLocalY: 0,
+    powerPointerId: null,
+    powerStartLocalY: 0,
+    spinPointerId: null,
+  });
 
   const isHumanTurn =
     match.winner === null &&
@@ -368,6 +425,96 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
     (config.mode === 'local' ||
       (config.mode === 'ai' && match.currentPlayer === 0) ||
       (config.mode === 'online' && match.currentPlayer === (config.localPlayerIndex ?? 0)));
+
+  matchRef.current = match;
+  spinRef.current = spin;
+  careerStatsRef.current = careerStats;
+  selectedCueRef.current = selectedCue;
+  feltThemeRef.current = feltTheme;
+  isPortraitFallbackRef.current = isPortraitFallback;
+  isHumanTurnRef.current = isHumanTurn;
+
+  // Helper to update Power Meter DOM directly at 120 FPS without React re-renders
+  const syncPowerDom = useCallback((p: number) => {
+    pullPowerRef.current = p;
+    if (powerPctRef.current) {
+      powerPctRef.current.textContent = `${Math.round(p * 100)}%`;
+    }
+    if (powerFillRef.current) {
+      powerFillRef.current.style.height = `${Math.max(12, p * 100)}%`;
+      powerFillRef.current.style.background =
+        p > 0.78
+          ? 'linear-gradient(180deg, #F59E0B, #EF4444)'
+          : 'linear-gradient(180deg, #34D399, #F59E0B)';
+    }
+  }, []);
+
+  // Helper to update Spin Dot DOM directly during drag
+  const syncSpinDom = useCallback((nx: number, ny: number) => {
+    spinRef.current = { x: nx, y: ny };
+    if (spinPadDotRef.current) {
+      spinPadDotRef.current.style.left = `${50 + nx * 42}%`;
+      spinPadDotRef.current.style.top = `${50 - ny * 42}%`;
+    }
+    if (spinBtnDotRef.current) {
+      spinBtnDotRef.current.style.transform = `translate(${nx * 11}px, ${-ny * 11}px)`;
+    }
+  }, []);
+
+  // 1. Native Landscape Lock on Mount + Clean Unlock on Unmount + Portrait Fallback Detection
+  useEffect(() => {
+    let enteredFullscreen = false;
+
+    const lockLandscape = async () => {
+      try {
+        const docEl = document.documentElement;
+        if (document.fullscreenEnabled && !document.fullscreenElement && docEl.requestFullscreen) {
+          await docEl.requestFullscreen().catch(() => {});
+          enteredFullscreen = Boolean(document.fullscreenElement);
+        }
+        const orient = (
+          screen as unknown as {
+            orientation?: { lock?: (mode: string) => Promise<void>; unlock?: () => void };
+          }
+        ).orientation;
+        if (orient?.lock) {
+          await orient.lock('landscape').catch(() => {});
+        }
+      } catch {
+        // Fallback CSS rotation handles portrait-locked mobile browsers cleanly
+      }
+    };
+
+    lockLandscape();
+
+    const checkViewport = () => {
+      const portrait = window.innerHeight > window.innerWidth;
+      setIsPortraitFallback(portrait);
+    };
+    checkViewport();
+
+    const ro = new ResizeObserver(checkViewport);
+    ro.observe(document.documentElement);
+    window.addEventListener('resize', checkViewport);
+    window.addEventListener('orientationchange', checkViewport);
+
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', checkViewport);
+      window.removeEventListener('orientationchange', checkViewport);
+      try {
+        const orient = (
+          screen as unknown as { orientation?: { unlock?: () => void } }
+        ).orientation;
+        orient?.unlock?.();
+        if (enteredFullscreen && document.fullscreenElement && document.exitFullscreen) {
+          document.exitFullscreen().catch(() => {});
+        }
+      } catch {
+        // ignore unlock errors
+      }
+    };
+  }, []);
 
   const recordCareerProgress = useCallback(
     (ballsCount: number, didHumanWin: boolean) => {
@@ -382,12 +529,32 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
       );
       savePoolCareerStats(updated);
       setCareerStats(updated);
+      syncProfileUnlocks();
       if (newlyUnlocked.length > 0) {
         setUnlockToast(`Unlocked Cue: ${newlyUnlocked[0].name}!`);
       }
     },
     []
   );
+
+  const matchXpAwardedRef = useRef(false);
+  useEffect(() => {
+    if (match.winner === null) {
+      matchXpAwardedRef.current = false;
+      return;
+    }
+    if (matchXpAwardedRef.current) return;
+    matchXpAwardedRef.current = true;
+    const won =
+      config.mode === 'local' ||
+      (config.mode === 'ai' && match.winner === 0) ||
+      (config.mode === 'online' && match.winner === (config.localPlayerIndex ?? 0));
+    awardMatchXp({
+      gameId: 'pool',
+      won,
+      matchKey: `pool-${config.roomCode || 'local'}-${match.turnId}-${match.winner}`,
+    });
+  }, [match.winner, match.turnId, config.mode, config.roomCode, config.localPlayerIndex]);
 
   useEffect(() => {
     if (!unlockToast) return;
@@ -401,13 +568,13 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
     droppingBallsRef.current = [];
     isSimulatingRef.current = false;
     setIsShooting(false);
-    setAimAngle(0);
     aimAngleRef.current = 0;
-    setPullPower(0);
-    pullPowerRef.current = 0;
+    targetAimAngleRef.current = 0;
+    syncPowerDom(0);
     setSpin({ x: 0, y: 0 });
+    syncSpinDom(0, 0);
     setMatch(fresh);
-    setShotTimeLeft(selectedCue.shotTimerSec);
+    setShotTimeLeft(selectedCueRef.current.shotTimerSec);
     if (config.mode === 'online' && config.roomCode) {
       await updateRoomState(config.roomCode, {
         status: 'playing',
@@ -415,7 +582,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
         turnStartedAt: Date.now(),
       });
     }
-  }, [config, selectedCue.shotTimerSec]);
+  }, [config, syncPowerDom, syncSpinDom]);
 
   useEffect(() => {
     if (config.mode !== 'online' || !config.roomCode) return;
@@ -440,12 +607,12 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
         ) {
           simBallsRef.current = room.gameState.balls.map((b) => ({ ...b }));
           setMatch(room.gameState);
-          setShotTimeLeft(selectedCue.shotTimerSec);
+          setShotTimeLeft(selectedCueRef.current.shotTimerSec);
         }
       }
     );
     return () => unsub();
-  }, [config.mode, config.roomCode, config.isHost, selectedCue.shotTimerSec]);
+  }, [config.mode, config.roomCode, config.isHost]);
 
   const fireShot = useCallback(
     (angle: number, power: number, appliedSpin: SpinOffset) => {
@@ -453,8 +620,9 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
       const cue = simBallsRef.current.find((b) => b.id === 0);
       if (!cue || cue.pocketed) return;
 
+      const activeCue = selectedCueRef.current;
       const clampedPower = Math.max(0.12, Math.min(1, power));
-      const speed = clampedPower * 1280 * selectedCue.powerMultiplier;
+      const speed = clampedPower * 1280 * activeCue.powerMultiplier;
 
       cue.vx = Math.cos(angle) * speed;
       cue.vy = Math.sin(angle) * speed;
@@ -467,20 +635,21 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
         cuePocketed: false,
       };
       activeSpinRef.current = {
-        follow: appliedSpin.y * selectedCue.spinControl,
-        english: appliedSpin.x * selectedCue.spinControl,
+        follow: appliedSpin.y * activeCue.spinControl,
+        english: appliedSpin.x * activeCue.spinControl,
         appliedAfterFirstHit: false,
       };
 
       isSimulatingRef.current = true;
       setIsShooting(true);
-      setPullPower(0);
-      pullPowerRef.current = 0;
+      syncPowerDom(0);
       setShowSpinPad(false);
       soundEngine.poolCueStrike(clampedPower);
     },
-    [selectedCue]
+    [syncPowerDom]
   );
+  const fireShotRef = useRef(fireShot);
+  fireShotRef.current = fireShot;
 
   useEffect(() => {
     setShotTimeLeft(selectedCue.shotTimerSec);
@@ -491,7 +660,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
     const iv = setInterval(() => {
       setShotTimeLeft((prev) => {
         if (prev <= 1) {
-          if (isHumanTurn) {
+          if (isHumanTurnRef.current) {
             const opp: 0 | 1 = matchRef.current.currentPlayer === 0 ? 1 : 0;
             const oppName = config.playerNames[opp] || `Player ${opp + 1}`;
             const nextState: PoolMatchState = {
@@ -508,20 +677,21 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
               updateRoomState(config.roomCode, { gameState: nextState, turnStartedAt: Date.now() });
             }
           }
-          return selectedCue.shotTimerSec;
+          return selectedCueRef.current.shotTimerSec;
         }
         return prev - 1;
       });
     }, 1000);
     return () => clearInterval(iv);
-  }, [match.winner, isShooting, isHumanTurn, config, selectedCue.shotTimerSec]);
+  }, [match.winner, isShooting, config]);
 
   // Smart AI Turn trigger
   useEffect(() => {
     if (config.mode !== 'ai') return;
     if (match.winner !== null || match.currentPlayer !== 1 || isShooting) return;
 
-    const timer = setTimeout(() => {
+    let innerTimer: number | null = null;
+    const timer = window.setTimeout(() => {
       const plan = computeAIShot(matchRef.current, config.difficulty);
       if (plan.placeCue) {
         const cue = simBallsRef.current.find((b) => b.id === 0);
@@ -532,16 +702,244 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
         }
       }
       aimAngleRef.current = plan.angle;
-      setAimAngle(plan.angle);
-      setTimeout(() => {
-        fireShot(plan.angle, plan.power, { x: 0, y: 0.15 });
+      targetAimAngleRef.current = plan.angle;
+      innerTimer = window.setTimeout(() => {
+        fireShotRef.current(plan.angle, plan.power, { x: 0, y: 0.15 });
       }, 420);
     }, 650);
 
-    return () => clearTimeout(timer);
-  }, [config.mode, config.difficulty, match.currentPlayer, match.winner, match.turnId, isShooting, fireShot]);
+    return () => {
+      window.clearTimeout(timer);
+      if (innerTimer !== null) window.clearTimeout(innerTimer);
+    };
+  }, [config.mode, config.difficulty, match.currentPlayer, match.winner, match.turnId, isShooting]);
 
-  // Main Physics + High-DPI Canvas Render Loop
+  // Zero-Latency Native { passive: false } Pointer Pipeline for Canvas, Fine-Tune Wheel, and Power Meter
+  useEffect(() => {
+    const canvasEl = canvasRef.current;
+    const wheelEl = wheelElRef.current;
+    const powerEl = powerElRef.current;
+    if (!canvasEl || !wheelEl || !powerEl) return;
+
+    const pointerToTable = (clientX: number, clientY: number) => {
+      const local = mapClientToLocal(canvasEl, clientX, clientY, isPortraitFallbackRef.current);
+      const scale = Math.min(local.w / FULL_W, local.h / FULL_H);
+      const offsetX = (local.w - FULL_W * scale) / 2;
+      const offsetY = (local.h - FULL_H * scale) / 2;
+      return {
+        x: (local.x - offsetX) / scale - RAIL_PAD,
+        y: (local.y - offsetY) / scale - RAIL_PAD,
+      };
+    };
+
+    const getLocalSliderY = (clientX: number, clientY: number) =>
+      isPortraitFallbackRef.current ? -clientX : clientY;
+
+    const onCanvasDown = (e: PointerEvent) => {
+      if (!isHumanTurnRef.current || isSimulatingRef.current) return;
+      e.preventDefault();
+      const pt = pointerToTable(e.clientX, e.clientY);
+      const cue = simBallsRef.current.find((b) => b.id === 0);
+      if (!cue) return;
+
+      canvasEl.setPointerCapture(e.pointerId);
+      pointerStateRef.current.canvasPointerId = e.pointerId;
+
+      if (matchRef.current.ballInHand && Math.hypot(pt.x - cue.x, pt.y - cue.y) < BALL_R * 2.8) {
+        pointerStateRef.current.draggingCueBall = true;
+        return;
+      }
+
+      pointerStateRef.current.draggingAim = true;
+      aimLerpFactorRef.current = 0.85;
+      const ang = Math.atan2(pt.y - cue.y, pt.x - cue.x);
+      targetAimAngleRef.current = ang;
+      aimAngleRef.current = ang;
+    };
+
+    const onCanvasMove = (e: PointerEvent) => {
+      if (pointerStateRef.current.canvasPointerId !== e.pointerId) return;
+      if (!isHumanTurnRef.current || isSimulatingRef.current) return;
+      e.preventDefault();
+
+      const pt = pointerToTable(e.clientX, e.clientY);
+      const cue = simBallsRef.current.find((b) => b.id === 0);
+      if (!cue) return;
+
+      if (pointerStateRef.current.draggingCueBall) {
+        const clampedX = Math.max(BALL_R + 14, Math.min(TABLE_W - BALL_R - 14, pt.x));
+        const clampedY = Math.max(BALL_R + 14, Math.min(TABLE_H - BALL_R - 14, pt.y));
+        if (isValidCuePlacement(simBallsRef.current, clampedX, clampedY)) {
+          cue.x = clampedX;
+          cue.y = clampedY;
+        }
+        return;
+      }
+
+      if (pointerStateRef.current.draggingAim) {
+        aimLerpFactorRef.current = 0.85;
+        targetAimAngleRef.current = Math.atan2(pt.y - cue.y, pt.x - cue.x);
+      }
+    };
+
+    const onCanvasUp = (e: PointerEvent) => {
+      if (pointerStateRef.current.canvasPointerId !== e.pointerId) return;
+      pointerStateRef.current.canvasPointerId = null;
+      pointerStateRef.current.draggingCueBall = false;
+      pointerStateRef.current.draggingAim = false;
+      if (canvasEl.hasPointerCapture(e.pointerId)) {
+        canvasEl.releasePointerCapture(e.pointerId);
+      }
+    };
+
+    // Right-Edge Fine-Tune Aim Wheel (1.0 lerp exact micro-step)
+    const onWheelDown = (e: PointerEvent) => {
+      if (!isHumanTurnRef.current || isSimulatingRef.current) return;
+      e.preventDefault();
+      wheelEl.setPointerCapture(e.pointerId);
+      pointerStateRef.current.wheelPointerId = e.pointerId;
+      pointerStateRef.current.wheelLastLocalY = getLocalSliderY(e.clientX, e.clientY);
+    };
+
+    const onWheelMove = (e: PointerEvent) => {
+      if (pointerStateRef.current.wheelPointerId !== e.pointerId) return;
+      if (!isHumanTurnRef.current || isSimulatingRef.current) return;
+      e.preventDefault();
+      const curY = getLocalSliderY(e.clientX, e.clientY);
+      const dy = curY - pointerStateRef.current.wheelLastLocalY;
+      pointerStateRef.current.wheelLastLocalY = curY;
+
+      aimLerpFactorRef.current = 1.0;
+      const next = targetAimAngleRef.current + dy * 0.0018;
+      targetAimAngleRef.current = next;
+      aimAngleRef.current = next;
+    };
+
+    const onWheelUp = (e: PointerEvent) => {
+      if (pointerStateRef.current.wheelPointerId !== e.pointerId) return;
+      pointerStateRef.current.wheelPointerId = null;
+      if (wheelEl.hasPointerCapture(e.pointerId)) {
+        wheelEl.releasePointerCapture(e.pointerId);
+      }
+    };
+
+    // Left-Edge Pull-Back Power Meter
+    const onPowerDown = (e: PointerEvent) => {
+      if (!isHumanTurnRef.current || isSimulatingRef.current) return;
+      e.preventDefault();
+      powerEl.setPointerCapture(e.pointerId);
+      pointerStateRef.current.powerPointerId = e.pointerId;
+      pointerStateRef.current.powerStartLocalY = getLocalSliderY(e.clientX, e.clientY);
+      syncPowerDom(0.08);
+    };
+
+    const onPowerMove = (e: PointerEvent) => {
+      if (pointerStateRef.current.powerPointerId !== e.pointerId) return;
+      if (!isHumanTurnRef.current || isSimulatingRef.current) return;
+      e.preventDefault();
+      const curY = getLocalSliderY(e.clientX, e.clientY);
+      const dy = Math.max(0, curY - pointerStateRef.current.powerStartLocalY);
+      const p = Math.min(1, dy / 140);
+      syncPowerDom(p);
+    };
+
+    const onPowerUp = (e: PointerEvent) => {
+      if (pointerStateRef.current.powerPointerId !== e.pointerId) return;
+      pointerStateRef.current.powerPointerId = null;
+      if (powerEl.hasPointerCapture(e.pointerId)) {
+        powerEl.releasePointerCapture(e.pointerId);
+      }
+      const p = pullPowerRef.current;
+      if (p >= 0.14 && isHumanTurnRef.current) {
+        fireShotRef.current(aimAngleRef.current, p, spinRef.current);
+      } else {
+        syncPowerDom(0);
+      }
+    };
+
+    const opts: AddEventListenerOptions = { passive: false };
+    canvasEl.addEventListener('pointerdown', onCanvasDown, opts);
+    canvasEl.addEventListener('pointermove', onCanvasMove, opts);
+    canvasEl.addEventListener('pointerup', onCanvasUp, opts);
+    canvasEl.addEventListener('pointercancel', onCanvasUp, opts);
+
+    wheelEl.addEventListener('pointerdown', onWheelDown, opts);
+    wheelEl.addEventListener('pointermove', onWheelMove, opts);
+    wheelEl.addEventListener('pointerup', onWheelUp, opts);
+    wheelEl.addEventListener('pointercancel', onWheelUp, opts);
+
+    powerEl.addEventListener('pointerdown', onPowerDown, opts);
+    powerEl.addEventListener('pointermove', onPowerMove, opts);
+    powerEl.addEventListener('pointerup', onPowerUp, opts);
+    powerEl.addEventListener('pointercancel', onPowerUp, opts);
+
+    return () => {
+      canvasEl.removeEventListener('pointerdown', onCanvasDown);
+      canvasEl.removeEventListener('pointermove', onCanvasMove);
+      canvasEl.removeEventListener('pointerup', onCanvasUp);
+      canvasEl.removeEventListener('pointercancel', onCanvasUp);
+
+      wheelEl.removeEventListener('pointerdown', onWheelDown);
+      wheelEl.removeEventListener('pointermove', onWheelMove);
+      wheelEl.removeEventListener('pointerup', onWheelUp);
+      wheelEl.removeEventListener('pointercancel', onWheelUp);
+
+      powerEl.removeEventListener('pointerdown', onPowerDown);
+      powerEl.removeEventListener('pointermove', onPowerMove);
+      powerEl.removeEventListener('pointerup', onPowerUp);
+      powerEl.removeEventListener('pointercancel', onPowerUp);
+    };
+  }, [syncPowerDom]);
+
+  // Native { passive: false } Pointer Pipeline for Spin Ball Pad when open
+  useEffect(() => {
+    const padEl = spinPadElRef.current;
+    if (!showSpinPad || !padEl) return;
+
+    const applySpinFromPointer = (clientX: number, clientY: number) => {
+      const local = mapClientToLocal(padEl, clientX, clientY, isPortraitFallbackRef.current);
+      const nx = Math.max(-0.88, Math.min(0.88, (local.x / Math.max(1, local.w) - 0.5) * 2));
+      const ny = Math.max(-0.88, Math.min(0.88, -(local.y / Math.max(1, local.h) - 0.5) * 2));
+      syncSpinDom(nx, ny);
+    };
+
+    const onPadDown = (e: PointerEvent) => {
+      e.preventDefault();
+      padEl.setPointerCapture(e.pointerId);
+      pointerStateRef.current.spinPointerId = e.pointerId;
+      applySpinFromPointer(e.clientX, e.clientY);
+    };
+
+    const onPadMove = (e: PointerEvent) => {
+      if (pointerStateRef.current.spinPointerId !== e.pointerId) return;
+      e.preventDefault();
+      applySpinFromPointer(e.clientX, e.clientY);
+    };
+
+    const onPadUp = (e: PointerEvent) => {
+      if (pointerStateRef.current.spinPointerId !== e.pointerId) return;
+      pointerStateRef.current.spinPointerId = null;
+      if (padEl.hasPointerCapture(e.pointerId)) {
+        padEl.releasePointerCapture(e.pointerId);
+      }
+      setSpin(spinRef.current);
+    };
+
+    const opts: AddEventListenerOptions = { passive: false };
+    padEl.addEventListener('pointerdown', onPadDown, opts);
+    padEl.addEventListener('pointermove', onPadMove, opts);
+    padEl.addEventListener('pointerup', onPadUp, opts);
+    padEl.addEventListener('pointercancel', onPadUp, opts);
+
+    return () => {
+      padEl.removeEventListener('pointerdown', onPadDown);
+      padEl.removeEventListener('pointermove', onPadMove);
+      padEl.removeEventListener('pointerup', onPadUp);
+      padEl.removeEventListener('pointercancel', onPadUp);
+    };
+  }, [showSpinPad, syncSpinDom]);
+
+  // Main 60/120 FPS Physics + High-DPI Cached Sprite Canvas Render Loop
   useEffect(() => {
     let rafId = 0;
     let lastTime = performance.now();
@@ -550,14 +948,34 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
       const dt = Math.min(0.032, (now - lastTime) / 1000);
       lastTime = now;
 
-      // Advance pocket-drop animations
+      // Smooth shortest-arc cue angle interpolation (0.85 swipe / 1.0 fine-tune wheel)
+      const curAngle = aimAngleRef.current;
+      const targetAngle = targetAimAngleRef.current;
+      const diff = Math.atan2(Math.sin(targetAngle - curAngle), Math.cos(targetAngle - curAngle));
+      if (Math.abs(diff) > 0.00015) {
+        aimAngleRef.current = curAngle + diff * aimLerpFactorRef.current;
+      } else {
+        aimAngleRef.current = targetAngle;
+      }
+
+      // Direct DOM update for degree label & fine-tune wheel ticks (zero React re-renders)
+      const deg = Math.round((((aimAngleRef.current * 180) / Math.PI) % 360 + 360) % 360);
+      if (deg !== lastDisplayedDegRef.current) {
+        lastDisplayedDegRef.current = deg;
+        if (aimDegRef.current) {
+          aimDegRef.current.textContent = `${deg}°`;
+        }
+      }
+      if (wheelTicksRef.current) {
+        wheelTicksRef.current.style.transform = `translateY(${((aimAngleRef.current * 110) % 14).toFixed(2)}px)`;
+      }
+
       if (droppingBallsRef.current.length > 0) {
         droppingBallsRef.current = droppingBallsRef.current
           .map((d) => ({ ...d, progress: d.progress + dt * 3.1 }))
           .filter((d) => d.progress < 1);
       }
 
-      // Step physics if active
       if (isSimulatingRef.current) {
         const stillMoving = stepPhysics(
           simBallsRef.current,
@@ -596,8 +1014,8 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
           simBallsRef.current = nextState.balls.map((b) => ({ ...b }));
           setMatch(nextState);
           setSpin({ x: 0, y: 0 });
+          syncSpinDom(0, 0);
 
-          // Track career unlock stats for human shots/wins
           const humanActor =
             config.mode === 'local' ||
             (config.mode === 'ai' && prevPlayer === 0) ||
@@ -624,7 +1042,6 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
         }
       }
 
-      // Draw Table
       const canvas = canvasRef.current;
       if (canvas) {
         const ctx = canvas.getContext('2d');
@@ -651,14 +1068,11 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
             ctx.translate(offsetX, offsetY);
             ctx.scale(scale, scale);
 
-            // 1. Rich Wood-Grain Mahogany Rails
             drawWoodGrainRails(ctx);
 
-            // Translate to playing surface origin
             ctx.save();
             ctx.translate(RAIL_PAD, RAIL_PAD);
 
-            // 2. Felt Surface with Overhead Studio Lighting
             const feltGrad = ctx.createRadialGradient(
               TABLE_W / 2,
               TABLE_H / 2,
@@ -667,7 +1081,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
               TABLE_H / 2,
               TABLE_W * 0.62
             );
-            if (feltTheme === 'emerald') {
+            if (feltThemeRef.current === 'emerald') {
               feltGrad.addColorStop(0, '#188250');
               feltGrad.addColorStop(0.68, '#0F5936');
               feltGrad.addColorStop(1, '#083620');
@@ -681,16 +1095,14 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
             ctx.roundRect(0, 0, TABLE_W, TABLE_H, 10);
             ctx.fill();
 
-            // Cushion Lip Inner Bevel & Shadow
             ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
             ctx.lineWidth = 10;
             ctx.strokeRect(0, 0, TABLE_W, TABLE_H);
 
-            ctx.strokeStyle = feltTheme === 'emerald' ? '#1E9B60' : '#2E7DD1';
+            ctx.strokeStyle = feltThemeRef.current === 'emerald' ? '#1E9B60' : '#2E7DD1';
             ctx.lineWidth = 2.2;
             ctx.strokeRect(3, 3, TABLE_W - 6, TABLE_H - 6);
 
-            // Head string line & rack foot spot
             ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
             ctx.lineWidth = 1.5;
             ctx.beginPath();
@@ -703,7 +1115,6 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
             ctx.arc(730, TABLE_H / 2, 4.2, 0, Math.PI * 2);
             ctx.fill();
 
-            // 3. Mother-of-Pearl & Gold Diamond Sights on Rails
             const topSights = [125, 250, 375, 625, 750, 875];
             topSights.forEach((sx) => {
               drawDiamondSight(ctx, sx, -21, true);
@@ -714,9 +1125,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
               drawDiamondSight(ctx, TABLE_W + 21, sy, false);
             });
 
-            // 4. Leather & Brushed-Brass Drop Pockets
             for (const p of POCKETS) {
-              // Outer brass & dark leather collar
               ctx.fillStyle = '#2B1409';
               ctx.beginPath();
               ctx.arc(p.x, p.y, p.r + 7, 0, Math.PI * 2);
@@ -728,7 +1137,6 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
               ctx.arc(p.x, p.y, p.r + 6.5, 0, Math.PI * 2);
               ctx.stroke();
 
-              // Deep well
               const pGrad = ctx.createRadialGradient(p.x, p.y, 2, p.x, p.y, p.r);
               pGrad.addColorStop(0, '#010205');
               pGrad.addColorStop(0.7, '#060911');
@@ -739,7 +1147,6 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
               ctx.fill();
             }
 
-            // 5. Smooth Pocket-Drop Animations (inside pocket wells)
             for (const d of droppingBallsRef.current) {
               const t = Math.min(1, d.progress);
               const easeIn = t * t;
@@ -760,15 +1167,16 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
               );
             }
 
-            // 6. Aiming Trajectory & Ghost Ball Preview
             const cueBall = simBallsRef.current.find((b) => b.id === 0);
+            const activeCue = selectedCueRef.current;
+
             if (
               cueBall &&
               !cueBall.pocketed &&
               !isSimulatingRef.current &&
               matchRef.current.winner === null
             ) {
-              if (matchRef.current.ballInHand && isHumanTurn) {
+              if (matchRef.current.ballInHand && isHumanTurnRef.current) {
                 const valid = isValidCuePlacement(simBallsRef.current, cueBall.x, cueBall.y);
                 ctx.strokeStyle = valid
                   ? 'rgba(52, 211, 153, 0.85)'
@@ -784,11 +1192,11 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
               const preview = computeAimPreview(
                 simBallsRef.current,
                 aimAngleRef.current,
-                selectedCue.aimLength,
+                activeCue.aimLength,
                 spinRef.current
               );
               if (preview) {
-                ctx.strokeStyle = 'rgba(255, 255, 255, 0.76)';
+                ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
                 ctx.lineWidth = 1.8;
                 ctx.setLineDash([7, 6]);
                 ctx.beginPath();
@@ -812,8 +1220,8 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
                         matchRef.current.playerGroups[matchRef.current.currentPlayer] ||
                       targetObj.id === 8;
                     ctx.strokeStyle = legalHit
-                      ? 'rgba(251, 191, 36, 0.88)'
-                      : 'rgba(244, 63, 94, 0.88)';
+                      ? 'rgba(251, 191, 36, 0.9)'
+                      : 'rgba(244, 63, 94, 0.9)';
                     ctx.lineWidth = 2.3;
                     ctx.beginPath();
                     ctx.moveTo(targetObj.x, targetObj.y);
@@ -831,7 +1239,6 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
               }
             }
 
-            // 7. Draw Active Balls with Glossy Specular Lighting & Rotating Numbers
             for (const b of simBallsRef.current) {
               if (b.pocketed) continue;
               drawGlossyPoolBall(
@@ -847,7 +1254,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
               );
             }
 
-            // 8. Draw Cue Stick with Detailed Wrap & Inlay
+            // Draw Cached High-DPI Offscreen Cue Stick Sprite via translate() + rotate()
             if (
               cueBall &&
               !cueBall.pocketed &&
@@ -856,62 +1263,38 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
             ) {
               const pullBack = pullPowerRef.current * 82;
               const startDist = BALL_R + 12 + pullBack;
-              const cueLen = 336;
+              const sprite = getCueSprite(activeCue, dpr);
+
+              // Subtle felt drop shadow directly beneath the cue stick
+              ctx.save();
+              ctx.translate(cueBall.x + 2.5, cueBall.y + 4.5);
+              ctx.rotate(aimAngleRef.current + Math.PI);
+              ctx.fillStyle = 'rgba(0, 0, 0, 0.32)';
+              ctx.beginPath();
+              ctx.moveTo(startDist, -1.8);
+              ctx.lineTo(startDist + CUE_SPRITE_METRICS.cueLength, -5.5);
+              ctx.lineTo(startDist + CUE_SPRITE_METRICS.cueLength, 5.5);
+              ctx.lineTo(startDist, 1.8);
+              ctx.closePath();
+              ctx.fill();
+              ctx.restore();
+
+              // Crisp pre-rendered high-DPI cue stick sprite
               ctx.save();
               ctx.translate(cueBall.x, cueBall.y);
               ctx.rotate(aimAngleRef.current + Math.PI);
-
-              // Cue shadow
-              ctx.fillStyle = 'rgba(0, 0, 0, 0.36)';
-              ctx.fillRect(startDist, 3.5, cueLen, 7.5);
-
-              // Tip (blue chalk) & Ivory Ferrule
-              ctx.fillStyle = '#38BDF8';
-              ctx.fillRect(startDist, -2.2, 5, 4.4);
-              ctx.fillStyle = '#F8FAFC';
-              ctx.fillRect(startDist + 5, -2.4, 7, 4.8);
-
-              // Tapered Shaft
-              ctx.fillStyle = selectedCue.shaftColor;
-              ctx.beginPath();
-              ctx.moveTo(startDist + 12, -2.4);
-              ctx.lineTo(startDist + 178, -4.2);
-              ctx.lineTo(startDist + 178, 4.2);
-              ctx.lineTo(startDist + 12, 2.4);
-              ctx.closePath();
-              ctx.fill();
-
-              // Metallic Joint Collar
-              ctx.fillStyle = selectedCue.accentColor;
-              ctx.fillRect(startDist + 178, -4.5, 9, 9);
-
-              // Butt & Leather Wrap
-              ctx.fillStyle = selectedCue.buttColor;
-              ctx.beginPath();
-              ctx.moveTo(startDist + 187, -4.5);
-              ctx.lineTo(startDist + cueLen, -6.3);
-              ctx.lineTo(startDist + cueLen, 6.3);
-              ctx.lineTo(startDist + 187, 4.5);
-              ctx.closePath();
-              ctx.fill();
-
-              ctx.fillStyle = selectedCue.wrapColor;
-              ctx.beginPath();
-              ctx.moveTo(startDist + 215, -4.9);
-              ctx.lineTo(startDist + 295, -5.8);
-              ctx.lineTo(startDist + 295, 5.8);
-              ctx.lineTo(startDist + 215, 4.9);
-              ctx.closePath();
-              ctx.fill();
-
-              // Butt cap ring
-              ctx.fillStyle = selectedCue.accentColor;
-              ctx.fillRect(startDist + cueLen - 8, -6.3, 8, 12.6);
+              ctx.drawImage(
+                sprite,
+                startDist - CUE_SPRITE_METRICS.tipX,
+                -CUE_SPRITE_METRICS.centerY,
+                CUE_SPRITE_METRICS.logicalWidth,
+                CUE_SPRITE_METRICS.logicalHeight
+              );
               ctx.restore();
             }
 
-            ctx.restore(); // end table origin
-            ctx.restore(); // end dpr scale
+            ctx.restore();
+            ctx.restore();
           }
         }
       }
@@ -921,120 +1304,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
 
     rafId = requestAnimationFrame(renderFrame);
     return () => cancelAnimationFrame(rafId);
-  }, [feltTheme, selectedCue, config.playerNames, config.mode, config.roomCode, config.localPlayerIndex, isHumanTurn, recordCareerProgress]);
-
-  const pointerToTable = (clientX: number, clientY: number) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return { x: TABLE_W / 2, y: TABLE_H / 2 };
-    const rect = canvas.getBoundingClientRect();
-    const scale = Math.min(rect.width / FULL_W, rect.height / FULL_H);
-    const offsetX = (rect.width - FULL_W * scale) / 2;
-    const offsetY = (rect.height - FULL_H * scale) / 2;
-    const x = (clientX - rect.left - offsetX) / scale - RAIL_PAD;
-    const y = (clientY - rect.top - offsetY) / scale - RAIL_PAD;
-    return { x, y };
-  };
-
-  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isHumanTurn || isSimulatingRef.current) return;
-    const pt = pointerToTable(e.clientX, e.clientY);
-    const cue = simBallsRef.current.find((b) => b.id === 0);
-    if (!cue) return;
-
-    e.currentTarget.setPointerCapture(e.pointerId);
-
-    if (match.ballInHand && Math.hypot(pt.x - cue.x, pt.y - cue.y) < BALL_R * 2.8) {
-      draggingCueBallRef.current = true;
-      return;
-    }
-
-    draggingAimRef.current = true;
-    const ang = Math.atan2(pt.y - cue.y, pt.x - cue.x);
-    aimAngleRef.current = ang;
-    setAimAngle(ang);
-  };
-
-  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isHumanTurn || isSimulatingRef.current) return;
-    const pt = pointerToTable(e.clientX, e.clientY);
-    const cue = simBallsRef.current.find((b) => b.id === 0);
-    if (!cue) return;
-
-    if (draggingCueBallRef.current) {
-      const clampedX = Math.max(BALL_R + 14, Math.min(TABLE_W - BALL_R - 14, pt.x));
-      const clampedY = Math.max(BALL_R + 14, Math.min(TABLE_H - BALL_R - 14, pt.y));
-      if (isValidCuePlacement(simBallsRef.current, clampedX, clampedY)) {
-        cue.x = clampedX;
-        cue.y = clampedY;
-      }
-      return;
-    }
-
-    if (draggingAimRef.current) {
-      const ang = Math.atan2(pt.y - cue.y, pt.x - cue.x);
-      aimAngleRef.current = ang;
-      setAimAngle(ang);
-    }
-  };
-
-  const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    draggingCueBallRef.current = false;
-    draggingAimRef.current = false;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-  };
-
-  // Right-edge Fine-Tune Aim Wheel handlers (micro-radians)
-  const handleWheelDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isHumanTurn) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    fineWheelLastYRef.current = e.clientY;
-  };
-  const handleWheelMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (fineWheelLastYRef.current === null || !isHumanTurn) return;
-    const dy = e.clientY - fineWheelLastYRef.current;
-    fineWheelLastYRef.current = e.clientY;
-    const next = aimAngleRef.current + dy * 0.0018;
-    aimAngleRef.current = next;
-    setAimAngle(next);
-  };
-  const handleWheelUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    fineWheelLastYRef.current = null;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-  };
-
-  // Left-edge Pull-Back Power Meter handlers
-  const handlePowerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isHumanTurn) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    powerPullStartYRef.current = e.clientY;
-    setPullPower(0.08);
-    pullPowerRef.current = 0.08;
-  };
-  const handlePowerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (powerPullStartYRef.current === null || !isHumanTurn) return;
-    const dy = Math.max(0, e.clientY - powerPullStartYRef.current);
-    const p = Math.min(1, dy / 140);
-    setPullPower(p);
-    pullPowerRef.current = p;
-  };
-  const handlePowerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (powerPullStartYRef.current === null) return;
-    powerPullStartYRef.current = null;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-    const p = pullPowerRef.current;
-    if (p >= 0.14 && isHumanTurn) {
-      fireShot(aimAngleRef.current, p, spinRef.current);
-    } else {
-      setPullPower(0);
-      pullPowerRef.current = 0;
-    }
-  };
+  }, [config.playerNames, config.mode, config.roomCode, config.localPlayerIndex, recordCareerProgress, syncSpinDom]);
 
   const solidsLeft = match.balls.filter((b) => !b.pocketed && b.id >= 1 && b.id <= 7);
   const stripesLeft = match.balls.filter((b) => !b.pocketed && b.id >= 9 && b.id <= 15);
@@ -1060,304 +1330,338 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
     );
   };
 
-  const aimDegrees = Math.round((((aimAngle * 180) / Math.PI) % 360 + 360) % 360);
+  const handleToggleMute = () => {
+    const next = soundEngine.toggleMute();
+    setMuted(next);
+  };
 
-  return (
-    <GameShell
-      title="8-Ball Pool"
-      config={config}
-      landscapeRecommended
-      statusBanner={match.lastMessage}
-      onExit={onExit}
-      onRestart={handleRestart}
-      headerRightExtra={
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => {
-              soundEngine.uiClick();
-              setFeltTheme((t) => (t === 'emerald' ? 'tournamentBlue' : 'emerald'));
-            }}
-            aria-label="Toggle Felt Color"
-            className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium text-slate-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
-          >
-            <Palette className="w-4 h-4 text-emerald-300" />
-            <span className="hidden sm:inline">Felt</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              soundEngine.uiClick();
-              setShowArmory(true);
-            }}
-            className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
-          >
-            <Sparkles className="w-4 h-4" />
-            <span className="hidden sm:inline">Cues</span>
-          </button>
-        </div>
+  const arenaContent = (
+    <div
+      className={
+        isPortraitFallback
+          ? 'flex flex-col bg-[#0B1120] select-none overflow-hidden'
+          : 'flex-1 min-h-0 flex flex-col p-1.5 sm:p-3 gap-1.5 sm:gap-2 overflow-hidden relative'
+      }
+      style={
+        isPortraitFallback
+          ? {
+              position: 'fixed',
+              top: '50%',
+              left: '50%',
+              width: '100dvh',
+              height: '100dvw',
+              transform: 'translate(-50%, -50%) rotate(90deg)',
+              transformOrigin: 'center center',
+              zIndex: 35,
+              paddingTop: 'max(4px, env(safe-area-inset-left))',
+              paddingBottom: 'max(6px, env(safe-area-inset-right))',
+              paddingLeft: 'max(8px, env(safe-area-inset-bottom))',
+              paddingRight: 'max(8px, env(safe-area-inset-top))',
+              gap: '6px',
+            }
+          : undefined
       }
     >
-      <div className="flex-1 min-h-0 flex flex-col p-1.5 sm:p-3 gap-1.5 sm:gap-2 overflow-hidden relative">
-        {/* Unlock Toast */}
-        {unlockToast && (
-          <div className="absolute top-14 left-1/2 -translate-x-1/2 z-40 glass-panel rounded-xl px-4 py-2 text-xs font-bold text-amber-200 shadow-xl pointer-events-none whitespace-nowrap">
-            {unlockToast}
-          </div>
-        )}
-
-        {/* Compact Player & Turn HUD */}
-        <div className="shrink-0 grid grid-cols-3 items-center gap-2 px-2 sm:px-4 py-1 sm:py-1.5 rounded-xl glass-card">
-          <div className={`min-w-0 ${match.currentPlayer === 0 ? 'opacity-100' : 'opacity-65'}`}>
-            <div className="flex items-center gap-1.5">
-              <span className="text-xs sm:text-sm font-bold text-slate-100 truncate">
-                {config.playerNames[0] || 'Player 1'}
-              </span>
-              {match.currentPlayer === 0 && match.winner === null && (
-                <span className="text-[10px] font-semibold text-emerald-300 shrink-0">· TURN</span>
-              )}
-            </div>
-            <div className="mt-0.5">{renderPlayerBalls(0)}</div>
-          </div>
-
-          <div className="text-center min-w-0">
-            <div className="font-mono-tabular text-xs sm:text-base font-bold text-amber-300">
-              {shotTimeLeft}s
-            </div>
-            <div className="text-[10px] sm:text-[11px] text-slate-300 truncate">
-              {match.lastMessage}
-            </div>
-          </div>
-
-          <div className={`min-w-0 text-right ${match.currentPlayer === 1 ? 'opacity-100' : 'opacity-65'}`}>
-            <div className="flex items-center justify-end gap-1.5">
-              {match.currentPlayer === 1 && match.winner === null && (
-                <span className="text-[10px] font-semibold text-emerald-300 shrink-0">TURN ·</span>
-              )}
-              <span className="text-xs sm:text-sm font-bold text-slate-100 truncate">
-                {config.playerNames[1] || 'Player 2'}
-              </span>
-            </div>
-            <div className="mt-0.5 flex justify-end">{renderPlayerBalls(1)}</div>
-          </div>
-        </div>
-
-        {/* Table + Side Controls (Left: Spin & Pull Power | Right: Vertical Fine-Tune Aim Wheel) */}
-        <div className="flex-1 min-h-0 flex items-stretch gap-1.5 sm:gap-3 overflow-hidden">
-          {/* LEFT EDGE: Cue-Ball Spin (English) Button + Pull-Back Power Meter */}
-          <div className="w-11 sm:w-14 shrink-0 flex flex-col items-center justify-between gap-1.5 py-0.5">
+      {/* Compact Top Bar inside CSS-Rotated Landscape Fallback */}
+      {isPortraitFallback && (
+        <div className="h-10 shrink-0 px-2 rounded-xl border border-amber-400/15 bg-slate-950/85 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
             <button
               type="button"
               onClick={() => {
                 soundEngine.uiClick();
-                setShowSpinPad((s) => !s);
+                onExit();
               }}
-              aria-label="Cue Ball Spin Control"
-              className={`w-11 h-11 rounded-full bg-gradient-to-br from-white to-slate-300 border-2 shadow-lg flex items-center justify-center relative cursor-pointer shrink-0 ${
-                showSpinPad ? 'border-amber-300 ring-2 ring-amber-400/50' : 'border-amber-400/70'
-              }`}
+              aria-label="Back to Lobby"
+              className="min-h-[44px] min-w-[44px] px-2 flex items-center justify-center gap-1 rounded-xl text-slate-300 hover:text-amber-200 hover:bg-white/5 cursor-pointer"
             >
-              <span className="absolute inset-2 rounded-full border border-slate-400/40 pointer-events-none" />
-              <span
-                className="w-2.5 h-2.5 rounded-full bg-rose-600 border border-white/80 absolute"
-                style={{
-                  transform: `translate(${spin.x * 11}px, ${-spin.y * 11}px)`,
-                }}
-              />
+              <ArrowLeft className="w-4 h-4" />
+              <span className="text-xs font-semibold">Lobby</span>
             </button>
-
-            <span className="font-mono-tabular text-[10px] font-bold text-amber-300">
-              {Math.round(pullPower * 100)}%
+            <span className="font-display text-sm font-bold text-amber-100 truncate">
+              8-Ball Pool
             </span>
-
-            <div
-              onPointerDown={handlePowerDown}
-              onPointerMove={handlePowerMove}
-              onPointerUp={handlePowerUp}
-              onPointerCancel={handlePowerUp}
-              className={`flex-1 w-full rounded-xl border border-amber-400/35 bg-slate-900/90 relative overflow-hidden touch-none flex flex-col items-center justify-start p-1.5 ${
-                isHumanTurn ? 'cursor-grab active:cursor-grabbing' : 'opacity-45 pointer-events-none'
-              }`}
-              title="Pull down & release to shoot"
-            >
-              <div
-                className="w-full rounded-lg transition-none"
-                style={{
-                  height: `${Math.max(12, pullPower * 100)}%`,
-                  background:
-                    pullPower > 0.78
-                      ? 'linear-gradient(180deg, #F59E0B, #EF4444)'
-                      : 'linear-gradient(180deg, #34D399, #F59E0B)',
-                }}
-              />
-              <div className="mt-auto text-[9px] font-bold text-slate-300 text-center leading-tight pb-0.5">
-                PULL
-              </div>
-            </div>
           </div>
 
-          {/* CENTER: High-DPI Table Canvas */}
-          <div
-            ref={containerRef}
-            className="flex-1 min-w-0 min-h-0 relative flex items-center justify-center"
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.uiClick();
+                setFeltTheme((t) => (t === 'emerald' ? 'tournamentBlue' : 'emerald'));
+              }}
+              aria-label="Toggle Felt Color"
+              className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium text-slate-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
+            >
+              <Palette className="w-4 h-4 text-emerald-300" />
+              <span>Felt</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.uiClick();
+                setShowArmory(true);
+              }}
+              aria-label="Cue Stick Armory"
+              className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>Cues</span>
+            </button>
+            {config.mode !== 'online' && (
+              <button
+                type="button"
+                onClick={() => {
+                  soundEngine.uiClick();
+                  handleRestart();
+                }}
+                aria-label="Restart Game"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-amber-200 hover:bg-white/5 cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleToggleMute}
+              aria-label={muted ? 'Unmute Sound' : 'Mute Sound'}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-amber-200 hover:bg-white/5 cursor-pointer"
+            >
+              {muted ? (
+                <VolumeX className="w-4 h-4 text-rose-400" />
+              ) : (
+                <Volume2 className="w-4 h-4 text-emerald-300" />
+              )}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Unlock Toast */}
+      {unlockToast && (
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-40 glass-panel rounded-xl px-4 py-2 text-xs font-bold text-amber-200 shadow-xl pointer-events-none whitespace-nowrap">
+          {unlockToast}
+        </div>
+      )}
+
+      {/* Compact Player & Turn HUD */}
+      <div className="shrink-0 grid grid-cols-3 items-center gap-2 px-2 sm:px-4 py-1 sm:py-1.5 rounded-xl glass-card">
+        <div className={`min-w-0 ${match.currentPlayer === 0 ? 'opacity-100' : 'opacity-65'}`}>
+          <div className="flex items-center gap-1.5">
+            <span className="text-xs sm:text-sm font-bold text-slate-100 truncate">
+              {config.playerNames[0] || 'Player 1'}
+            </span>
+            {match.currentPlayer === 0 && match.winner === null && (
+              <span className="text-[10px] font-semibold text-emerald-300 shrink-0">· TURN</span>
+            )}
+          </div>
+          <div className="mt-0.5">{renderPlayerBalls(0)}</div>
+        </div>
+
+        <div className="text-center min-w-0">
+          <div className="font-mono-tabular text-xs sm:text-base font-bold text-amber-300">
+            {shotTimeLeft}s
+          </div>
+          <div className="text-[10px] sm:text-[11px] text-slate-300 truncate">
+            {match.lastMessage}
+          </div>
+        </div>
+
+        <div className={`min-w-0 text-right ${match.currentPlayer === 1 ? 'opacity-100' : 'opacity-65'}`}>
+          <div className="flex items-center justify-end gap-1.5">
+            {match.currentPlayer === 1 && match.winner === null && (
+              <span className="text-[10px] font-semibold text-emerald-300 shrink-0">TURN ·</span>
+            )}
+            <span className="text-xs sm:text-sm font-bold text-slate-100 truncate">
+              {config.playerNames[1] || 'Player 2'}
+            </span>
+          </div>
+          <div className="mt-0.5 flex justify-end">{renderPlayerBalls(1)}</div>
+        </div>
+      </div>
+
+      {/* Table + Side Controls (Left: Spin & Pull Power | Right: Vertical Fine-Tune Aim Wheel) */}
+      <div className="flex-1 min-h-0 flex items-stretch gap-1.5 sm:gap-3 overflow-hidden">
+        {/* LEFT EDGE: Cue-Ball Spin (English) Button + Pull-Back Power Meter */}
+        <div className="w-11 sm:w-14 shrink-0 flex flex-col items-center justify-between gap-1.5 py-0.5">
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.uiClick();
+              setShowSpinPad((s) => !s);
+            }}
+            aria-label="Cue Ball Spin Control"
+            className={`w-11 h-11 rounded-full bg-gradient-to-br from-white to-slate-300 border-2 shadow-lg flex items-center justify-center relative cursor-pointer shrink-0 ${
+              showSpinPad ? 'border-amber-300 ring-2 ring-amber-400/50' : 'border-amber-400/70'
+            }`}
           >
-            <canvas
-              ref={canvasRef}
-              onPointerDown={handleCanvasPointerDown}
-              onPointerMove={handleCanvasPointerMove}
-              onPointerUp={handleCanvasPointerUp}
-              onPointerCancel={handleCanvasPointerUp}
-              className="w-full h-full touch-none block cursor-crosshair"
+            <span className="absolute inset-2 rounded-full border border-slate-400/40 pointer-events-none" />
+            <span
+              ref={spinBtnDotRef}
+              className="w-2.5 h-2.5 rounded-full bg-rose-600 border border-white/80 absolute"
               style={{
-                maxWidth: wrapW > 0 ? wrapW : '100%',
-                maxHeight: wrapH > 0 ? wrapH : '100%',
+                transform: `translate(${spin.x * 11}px, ${-spin.y * 11}px)`,
               }}
             />
+          </button>
 
-            {/* Floating Interactive Cue-Ball Spin (English) Selector */}
-            {showSpinPad && (
-              <div className="absolute left-1 sm:left-2 top-1 sm:top-2 z-30 glass-panel rounded-2xl p-3 w-52 max-w-[calc(100%-8px)] max-h-[calc(100%-8px)] overflow-y-auto custom-scroll">
-                <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-xs font-semibold text-amber-200">
-                    Cue Spin (English)
-                  </span>
+          <span ref={powerPctRef} className="font-mono-tabular text-[10px] font-bold text-amber-300">
+            0%
+          </span>
+
+          <div
+            ref={powerElRef}
+            className={`flex-1 w-full rounded-xl border border-amber-400/35 bg-slate-900/90 relative overflow-hidden touch-none flex flex-col items-center justify-start p-1.5 ${
+              isHumanTurn ? 'cursor-grab active:cursor-grabbing' : 'opacity-45 pointer-events-none'
+            }`}
+            title="Pull down & release to shoot"
+          >
+            <div
+              ref={powerFillRef}
+              className="w-full rounded-lg transition-none pointer-events-none"
+              style={{
+                height: '12%',
+                background: 'linear-gradient(180deg, #34D399, #F59E0B)',
+              }}
+            />
+            <div className="mt-auto text-[9px] font-bold text-slate-300 text-center leading-tight pb-0.5 pointer-events-none">
+              PULL
+            </div>
+          </div>
+        </div>
+
+        {/* CENTER: High-DPI Table Canvas */}
+        <div
+          ref={containerRef}
+          className="flex-1 min-w-0 min-h-0 relative flex items-center justify-center"
+        >
+          <canvas
+            ref={canvasRef}
+            className="w-full h-full touch-none block cursor-crosshair select-none"
+            style={{
+              touchAction: 'none',
+              maxWidth: wrapW > 0 ? wrapW : '100%',
+              maxHeight: wrapH > 0 ? wrapH : '100%',
+            }}
+          />
+
+          {/* Floating Interactive Cue-Ball Spin (English) Selector */}
+          {showSpinPad && (
+            <div className="absolute left-1 sm:left-2 top-1 sm:top-2 z-30 glass-panel rounded-2xl p-3 w-52 max-w-[calc(100%-8px)] max-h-[calc(100%-8px)] overflow-y-auto custom-scroll">
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="text-xs font-semibold text-amber-200">Cue Spin (English)</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundEngine.uiClick();
+                    setSpin({ x: 0, y: 0 });
+                    syncSpinDom(0, 0);
+                  }}
+                  className="min-h-[44px] px-2 text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
+                >
+                  Center
+                </button>
+              </div>
+
+              <div
+                ref={spinPadElRef}
+                className="w-28 h-28 mx-auto rounded-full bg-gradient-to-br from-white via-slate-100 to-slate-300 border-2 border-amber-400/60 relative cursor-crosshair touch-none shadow-inner"
+                style={{ touchAction: 'none' }}
+              >
+                <div className="absolute inset-4 rounded-full border border-slate-300/70 pointer-events-none" />
+                <div className="absolute inset-x-0 top-1/2 h-px bg-slate-300/80 pointer-events-none" />
+                <div className="absolute inset-y-0 left-1/2 w-px bg-slate-300/80 pointer-events-none" />
+                <div
+                  ref={spinPadDotRef}
+                  className="w-4 h-4 rounded-full bg-rose-600 border-2 border-white shadow-md absolute -translate-x-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{
+                    left: `${50 + spin.x * 42}%`,
+                    top: `${50 - spin.y * 42}%`,
+                  }}
+                />
+              </div>
+
+              <div className="mt-2.5 grid grid-cols-4 gap-1">
+                {[
+                  { label: 'Top', x: 0, y: 0.72 },
+                  { label: 'Back', x: 0, y: -0.72 },
+                  { label: 'Left', x: -0.72, y: 0 },
+                  { label: 'Right', x: 0.72, y: 0 },
+                ].map((preset) => (
                   <button
+                    key={preset.label}
                     type="button"
                     onClick={() => {
                       soundEngine.uiClick();
-                      setSpin({ x: 0, y: 0 });
+                      setSpin({ x: preset.x, y: preset.y });
+                      syncSpinDom(preset.x, preset.y);
                     }}
-                    className="min-h-[44px] px-2 text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
+                    className="min-h-[44px] rounded-lg bg-slate-900/90 border border-slate-700 text-[10px] font-semibold text-slate-200 hover:border-amber-400 cursor-pointer"
                   >
-                    Center
+                    {preset.label}
                   </button>
-                </div>
-
-                <div
-                  onPointerDown={(e) => {
-                    e.currentTarget.setPointerCapture(e.pointerId);
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const nx = Math.max(
-                      -0.88,
-                      Math.min(0.88, ((e.clientX - rect.left) / rect.width - 0.5) * 2)
-                    );
-                    const ny = Math.max(
-                      -0.88,
-                      Math.min(0.88, -((e.clientY - rect.top) / rect.height - 0.5) * 2)
-                    );
-                    setSpin({ x: nx, y: ny });
-                  }}
-                  onPointerMove={(e) => {
-                    if (e.buttons !== 1 && e.pointerType === 'mouse') return;
-                    if (!e.currentTarget.hasPointerCapture(e.pointerId) && e.buttons !== 1) return;
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const nx = Math.max(
-                      -0.88,
-                      Math.min(0.88, ((e.clientX - rect.left) / rect.width - 0.5) * 2)
-                    );
-                    const ny = Math.max(
-                      -0.88,
-                      Math.min(0.88, -((e.clientY - rect.top) / rect.height - 0.5) * 2)
-                    );
-                    setSpin({ x: nx, y: ny });
-                  }}
-                  className="w-28 h-28 mx-auto rounded-full bg-gradient-to-br from-white via-slate-100 to-slate-300 border-2 border-amber-400/60 relative cursor-crosshair touch-none shadow-inner"
-                >
-                  <div className="absolute inset-4 rounded-full border border-slate-300/70 pointer-events-none" />
-                  <div className="absolute inset-x-0 top-1/2 h-px bg-slate-300/80 pointer-events-none" />
-                  <div className="absolute inset-y-0 left-1/2 w-px bg-slate-300/80 pointer-events-none" />
-                  <div
-                    className="w-4 h-4 rounded-full bg-rose-600 border-2 border-white shadow-md absolute -translate-x-1/2 -translate-y-1/2 pointer-events-none"
-                    style={{
-                      left: `${50 + spin.x * 42}%`,
-                      top: `${50 - spin.y * 42}%`,
-                    }}
-                  />
-                </div>
-
-                {/* Quick Presets */}
-                <div className="mt-2.5 grid grid-cols-4 gap-1">
-                  {[
-                    { label: 'Top', x: 0, y: 0.72 },
-                    { label: 'Back', x: 0, y: -0.72 },
-                    { label: 'Left', x: -0.72, y: 0 },
-                    { label: 'Right', x: 0.72, y: 0 },
-                  ].map((preset) => (
-                    <button
-                      key={preset.label}
-                      type="button"
-                      onClick={() => {
-                        soundEngine.uiClick();
-                        setSpin({ x: preset.x, y: preset.y });
-                      }}
-                      className="min-h-[44px] rounded-lg bg-slate-900/90 border border-slate-700 text-[10px] font-semibold text-slate-200 hover:border-amber-400 cursor-pointer"
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="mt-1.5 text-center text-[10px] text-slate-300">
-                  {spin.y > 0.2
-                    ? 'Follow (Topspin)'
-                    : spin.y < -0.2
-                    ? 'Draw (Backspin)'
-                    : Math.abs(spin.x) > 0.2
-                    ? spin.x < 0
-                      ? 'Left English'
-                      : 'Right English'
-                    : 'Center Strike'}
-                </div>
+                ))}
               </div>
-            )}
-          </div>
 
-          {/* RIGHT EDGE: Vertical Fine-Tune Aim Wheel */}
-          <div className="w-11 sm:w-14 shrink-0 flex flex-col items-center justify-between py-0.5 gap-1.5">
-            <span className="font-mono-tabular text-[10px] font-bold text-amber-200">
-              {aimDegrees}°
-            </span>
-            <div
-              onPointerDown={handleWheelDown}
-              onPointerMove={handleWheelMove}
-              onPointerUp={handleWheelUp}
-              onPointerCancel={handleWheelUp}
-              className={`flex-1 w-full rounded-xl bg-gradient-to-b from-slate-900 via-slate-800 to-slate-900 border border-amber-400/35 flex flex-col items-center justify-between touch-none cursor-ns-resize overflow-hidden py-2 shadow-inner ${
-                !isHumanTurn ? 'opacity-45 pointer-events-none' : ''
-              }`}
-              title="Drag vertically for micro-precision aim"
-            >
-              <Crosshair className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-              <div className="flex-1 w-full px-2 flex flex-col justify-between py-1.5 overflow-hidden">
+              <div className="mt-1.5 text-center text-[10px] text-slate-300">
+                {spin.y > 0.2
+                  ? 'Follow (Topspin)'
+                  : spin.y < -0.2
+                  ? 'Draw (Backspin)'
+                  : Math.abs(spin.x) > 0.2
+                  ? spin.x < 0
+                    ? 'Left English'
+                    : 'Right English'
+                  : 'Center Strike'}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* RIGHT EDGE: Vertical Fine-Tune Aim Wheel */}
+        <div className="w-11 sm:w-14 shrink-0 flex flex-col items-center justify-between py-0.5 gap-1.5">
+          <span ref={aimDegRef} className="font-mono-tabular text-[10px] font-bold text-amber-200">
+            0°
+          </span>
+          <div
+            ref={wheelElRef}
+            className={`flex-1 w-full rounded-xl bg-gradient-to-b from-slate-900 via-slate-800 to-slate-900 border border-amber-400/35 flex flex-col items-center justify-between touch-none cursor-ns-resize overflow-hidden py-2 shadow-inner ${
+              !isHumanTurn ? 'opacity-45 pointer-events-none' : ''
+            }`}
+            style={{ touchAction: 'none' }}
+            title="Drag vertically for micro-precision aim"
+          >
+            <Crosshair className="w-3.5 h-3.5 text-amber-300 shrink-0 pointer-events-none" />
+            <div className="flex-1 w-full px-2 overflow-hidden py-1.5 pointer-events-none">
+              <div ref={wheelTicksRef} className="w-full h-full flex flex-col justify-between">
                 {Array.from({ length: 14 }).map((_, i) => (
                   <div
                     key={i}
                     className={`rounded-full ${
                       i % 3 === 0 ? 'h-1 bg-amber-300/80' : 'h-0.5 bg-slate-400/60'
                     }`}
-                    style={{
-                      transform: `translateY(${((aimAngle * 110) % 14)}px)`,
-                    }}
                   />
                 ))}
               </div>
-              <span className="text-[9px] font-bold text-amber-200/80 tracking-tight">AIM</span>
             </div>
+            <span className="text-[9px] font-bold text-amber-200/80 tracking-tight pointer-events-none">
+              AIM
+            </span>
           </div>
         </div>
       </div>
 
-      {/* 5 Unlockable Cue Sticks Armory Modal */}
+      {/* 10 Luxury Signature Cue Sticks Armory Modal */}
       {showArmory && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-4">
-          <div className="glass-panel rounded-2xl w-full max-w-md max-h-[88dvh] flex flex-col overflow-hidden">
+          <div className="glass-panel rounded-2xl w-full max-w-2xl max-h-[88%] flex flex-col overflow-hidden">
             <div className="flex items-center justify-between px-4 sm:px-5 py-3 border-b border-amber-400/15 shrink-0">
               <div>
                 <h3 className="font-display text-base sm:text-lg font-bold text-amber-100">
-                  Cue Stick Armory
+                  Signature Cue Armory
                 </h3>
                 <p className="text-[11px] font-mono-tabular text-slate-400">
-                  Balls Pocketed: {careerStats.ballsPocketed} · Wins: {careerStats.wins}
+                  10 Luxury Cues · Balls Pocketed: {careerStats.ballsPocketed} · Wins: {careerStats.wins}
                 </p>
               </div>
               <button
@@ -1368,10 +1672,11 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
                 Done
               </button>
             </div>
-            <div className="p-3.5 sm:p-4 space-y-2.5 overflow-y-auto custom-scroll">
+            <div className="p-3 sm:p-4 grid grid-cols-1 sm:grid-cols-2 gap-2.5 overflow-y-auto custom-scroll">
               {CUE_ARMORY.map((cue) => {
                 const unlocked = isCueUnlocked(cue, careerStats);
                 const active = cue.id === selectedCue.id;
+                const previewSrc = getCuePreviewDataUrl(cue);
                 return (
                   <button
                     key={cue.id}
@@ -1382,19 +1687,20 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
                       soundEngine.uiClick();
                       setSelectedCue(cue);
                       saveEquippedCueId(cue.id);
+                      syncProfileUnlocks();
                       setShowArmory(false);
                     }}
                     className={`w-full text-left rounded-xl p-3 border transition ${
                       !unlocked
-                        ? 'bg-slate-950/60 border-slate-800/70 opacity-65 cursor-not-allowed'
+                        ? 'bg-slate-950/65 border-slate-800/70 opacity-65 cursor-not-allowed'
                         : active
-                        ? 'bg-amber-500/15 border-amber-400/65 cursor-pointer'
+                        ? 'bg-amber-500/15 border-amber-400/75 shadow-[0_0_18px_rgba(251,191,36,0.18)] cursor-pointer'
                         : 'bg-slate-900/75 border-slate-800 hover:border-slate-600 cursor-pointer'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="text-sm font-bold text-slate-100 truncate">
+                        <div className="text-xs sm:text-sm font-bold text-slate-100 truncate">
                           {cue.name}
                         </div>
                         <div className="text-[11px] text-slate-400 truncate">
@@ -1413,18 +1719,26 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
                       )}
                     </div>
 
-                    {/* Visual Cue Preview */}
-                    <div className="mt-2 h-2.5 rounded-full overflow-hidden flex border border-white/15">
-                      <div className="w-[46%] h-full" style={{ backgroundColor: cue.shaftColor }} />
-                      <div className="w-2 h-full" style={{ backgroundColor: cue.accentColor }} />
-                      <div className="w-[24%] h-full" style={{ backgroundColor: cue.buttColor }} />
-                      <div className="flex-1 h-full" style={{ backgroundColor: cue.wrapColor }} />
+                    {/* High-DPI Cached Cue Stick Artwork Preview */}
+                    <div
+                      className="mt-2 h-7 rounded-lg px-2 flex items-center justify-center border border-amber-900/40 overflow-hidden"
+                      style={{
+                        background:
+                          'linear-gradient(180deg, #3D2111 0%, #261308 50%, #1C0D05 100%)',
+                      }}
+                    >
+                      <img
+                        src={previewSrc}
+                        alt={cue.name}
+                        draggable={false}
+                        className="w-full h-5 object-contain pointer-events-none select-none"
+                      />
                     </div>
 
                     <div className="mt-2 grid grid-cols-4 gap-1 text-[10px] text-slate-300 font-mono-tabular">
                       <span>PWR {Math.round(cue.powerMultiplier * 100)}</span>
-                      <span>AIM {Math.round(cue.aimLength * 44)}</span>
-                      <span>SPIN {Math.round(cue.spinControl * 74)}</span>
+                      <span>AIM {Math.round(cue.aimLength * 42)}</span>
+                      <span>SPIN {Math.round(cue.spinControl * 72)}</span>
                       <span>TIME {cue.shotTimerSec}s</span>
                     </div>
                   </button>
@@ -1463,6 +1777,45 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
           </div>
         </div>
       )}
+    </div>
+  );
+
+  return (
+    <GameShell
+      title="8-Ball Pool"
+      config={config}
+      statusBanner={match.lastMessage}
+      onExit={onExit}
+      onRestart={handleRestart}
+      headerRightExtra={
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.uiClick();
+              setFeltTheme((t) => (t === 'emerald' ? 'tournamentBlue' : 'emerald'));
+            }}
+            aria-label="Toggle Felt Color"
+            className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium text-slate-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
+          >
+            <Palette className="w-4 h-4 text-emerald-300" />
+            <span className="hidden sm:inline">Felt</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.uiClick();
+              setShowArmory(true);
+            }}
+            className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
+          >
+            <Sparkles className="w-4 h-4" />
+            <span className="hidden sm:inline">Cues</span>
+          </button>
+        </div>
+      }
+    >
+      {arenaContent}
     </GameShell>
   );
 };

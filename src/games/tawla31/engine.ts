@@ -22,6 +22,14 @@ export interface Tawla31Move {
   dieIndex: number;
 }
 
+export interface Tawla31TargetOption {
+  to: number | 'off';
+  steps: Tawla31Move[];
+  pipLabel: string;
+  totalPips: number;
+  isCombined: boolean;
+}
+
 export function createTawla31RoundState(
   scores: [number, number] = [0, 0],
   roundNumber = 1,
@@ -30,9 +38,9 @@ export function createTawla31RoundState(
   names: string[] = ['Player 1', 'Player 2']
 ): Tawla31State {
   const points = new Array<number>(24).fill(0);
-  // All 15 checkers stacked on opponent's 1-point
-  points[23] = 15; // Player 0 (Ivory) starts at 23, moves down to 0
-  points[0] = -15; // Player 1 (Obsidian) starts at 0, moves up to 23
+  // All 15 checkers stacked on opponent's 1-point corner
+  points[23] = 15; // Player 0 (Ivory) starts at Point 24 (index 23), moves down to 0
+  points[0] = -15; // Player 1 (Obsidian / AI) starts at Point 1 (index 0), moves up to 23
 
   return {
     points,
@@ -57,6 +65,59 @@ export function rollTawlaDice(): number[] {
   return d1 === d2 ? [d1, d1, d1, d1] : [d1, d2];
 }
 
+/**
+ * Returns true once the player's lead checker ("أول ورقة") has officially
+ * entered the opponent's home quadrant (the final 6 points of that player's path)
+ * or has already borne off at least one checker.
+ * - Player 0 path: 23 -> 0 -> off (final 6 points: 0..5)
+ * - Player 1 path: 0 -> 23 -> off (final 6 points: 18..23)
+ */
+export function hasFirstRunnerEnteredOppHome31(
+  points: number[],
+  borneOff: [number, number],
+  player: 0 | 1
+): boolean {
+  if (borneOff[player] > 0) return true;
+  if (player === 0) {
+    for (let i = 0; i <= 5; i++) {
+      if (points[i] > 0) return true;
+    }
+    return false;
+  } else {
+    for (let i = 18; i <= 23; i++) {
+      if (points[i] < 0) return true;
+    }
+    return false;
+  }
+}
+
+/**
+ * Enforces the mandatory Single Lead Checker ("أول ورقة") opening rule:
+ * While no checker has reached the final 6 points, ONLY the single lead checker
+ * may be moved; the remaining 14 checkers on the starting corner stay locked.
+ * Returns the single allowed `from` index, or `null` once unlocked.
+ */
+export function getLockedAllowedFrom31(
+  points: number[],
+  borneOff: [number, number],
+  player: 0 | 1
+): number | null {
+  if (hasFirstRunnerEnteredOppHome31(points, borneOff, player)) {
+    return null;
+  }
+  if (player === 0) {
+    for (let i = 6; i <= 22; i++) {
+      if (points[i] > 0) return i;
+    }
+    return 23;
+  } else {
+    for (let i = 17; i >= 1; i--) {
+      if (points[i] < 0) return i;
+    }
+    return 0;
+  }
+}
+
 export function allInHome31(points: number[], player: 0 | 1): boolean {
   if (player === 0) {
     // Home is 0..5
@@ -75,6 +136,7 @@ export function allInHome31(points: number[], player: 0 | 1): boolean {
 
 function getSingleDieMoves31(
   points: number[],
+  borneOff: [number, number],
   player: 0 | 1,
   dieValue: number,
   dieIndex: number
@@ -82,8 +144,11 @@ function getSingleDieMoves31(
   const moves: Tawla31Move[] = [];
   const dir = player === 0 ? -1 : 1;
   const canBearOff = allInHome31(points, player);
+  const allowedFrom = getLockedAllowedFrom31(points, borneOff, player);
 
   for (let from = 0; from < 24; from++) {
+    if (allowedFrom !== null && from !== allowedFrom) continue;
+
     const val = points[from];
     if (player === 0 && val <= 0) continue;
     if (player === 1 && val >= 0) continue;
@@ -184,7 +249,7 @@ function searchMaxSequences31(
     if (triedValues.has(val)) continue;
     triedValues.add(val);
 
-    const singleMoves = getSingleDieMoves31(points, player, val, dIdx);
+    const singleMoves = getSingleDieMoves31(points, borneOff, player, val, dIdx);
     for (const m of singleMoves) {
       const applied = applySingleMove31(points, borneOff, player, m);
       const sub = searchMaxSequences31(
@@ -240,6 +305,84 @@ export function getLegalFirstMoves31(state: Tawla31State): Tawla31Move[] {
     }
   }
   return firsts;
+}
+
+/**
+ * Returns all legal destination options (single die 1st/2nd, combined total sum,
+ * or 1x..4x double chains) for the selected checker at `fromPoint`.
+ * When multiple step orders reach the same destination, `prioritizedDieIndex`
+ * selects which die leads first.
+ */
+export function getLegalTargetOptionsFrom31(
+  state: Tawla31State,
+  fromPoint: number,
+  prioritizedDieIndex: number | null = null
+): Tawla31TargetOption[] {
+  if (!state.hasRolled || state.roundWinner !== null) return [];
+
+  const seqs = searchMaxSequences31(
+    state.points,
+    state.borneOff,
+    state.currentPlayer,
+    state.dice,
+    state.usedDiceIndices
+  );
+
+  // Order sequences so ones starting with prioritizedDieIndex are evaluated first
+  const orderedSeqs =
+    prioritizedDieIndex !== null
+      ? [...seqs].sort((a, b) => {
+          const aMatch = a.moves[0]?.dieIndex === prioritizedDieIndex ? 0 : 1;
+          const bMatch = b.moves[0]?.dieIndex === prioritizedDieIndex ? 0 : 1;
+          return aMatch - bMatch;
+        })
+      : seqs;
+
+  const byKey = new Map<string, Tawla31TargetOption>();
+  let singleOffAdded = false;
+
+  for (const seq of orderedSeqs) {
+    if (seq.moves.length === 0 || seq.moves[0].from !== fromPoint) continue;
+
+    let runningPips = 0;
+    for (let k = 0; k < seq.moves.length; k++) {
+      const mv = seq.moves[k];
+      if (k > 0) {
+        const prev = seq.moves[k - 1];
+        if (prev.to === 'off' || mv.from !== prev.to) break;
+      }
+
+      runningPips += state.dice[mv.dieIndex] || 0;
+      const isCombined = k > 0;
+
+      // Prefer 1-die bear-off over combined bear-off if both reach 'off'
+      if (mv.to === 'off') {
+        if (!isCombined) {
+          singleOffAdded = true;
+        } else if (singleOffAdded) {
+          continue;
+        }
+      }
+
+      const key = `${mv.to}:${isCombined ? 'sum' : 'single'}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          to: mv.to,
+          steps: seq.moves.slice(0, k + 1),
+          pipLabel: String(runningPips),
+          totalPips: runningPips,
+          isCombined,
+        });
+      }
+    }
+  }
+
+  // If both a single 'off' and combined 'off' slipped in (due to sequence order), keep shortest
+  if (singleOffAdded && byKey.has('off:sum')) {
+    byKey.delete('off:sum');
+  }
+
+  return Array.from(byKey.values());
 }
 
 export function executeMove31(
@@ -380,6 +523,11 @@ function evaluateBoard31(points: number[], borneOff: [number, number], player: 0
   let pipCount = 0;
   let primeBonus = 0;
   let consecutive = 0;
+
+  // Reward completing First Runner entry into opponent's home quadrant
+  if (hasFirstRunnerEnteredOppHome31(points, borneOff, player)) {
+    score += 90;
+  }
 
   for (let i = 0; i < 24; i++) {
     const v = points[i];

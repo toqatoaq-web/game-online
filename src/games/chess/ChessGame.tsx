@@ -5,6 +5,7 @@ import { GameShell } from '../../components/GameShell';
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
 import { subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { awardMatchXp } from '../../services/playerProfileService';
 import {
   ChessMove,
   ChessState,
@@ -114,6 +115,26 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
     });
     return () => unsub();
   }, [config.mode, config.roomCode, config.isHost]);
+
+  const matchXpAwardedRef = useRef(false);
+  useEffect(() => {
+    if (state.status === 'playing' || state.winner === null) {
+      matchXpAwardedRef.current = false;
+      return;
+    }
+    if (matchXpAwardedRef.current) return;
+    matchXpAwardedRef.current = true;
+    const won =
+      state.winner !== 'draw' &&
+      (config.mode === 'local' ||
+        (config.mode === 'ai' && state.winner === 'w') ||
+        (config.mode === 'online' && state.winner === myColor));
+    awardMatchXp({
+      gameId: 'chess',
+      won,
+      matchKey: `chess-${config.roomCode || 'local'}-${state.turnId}-${state.status}-${state.winner}`,
+    });
+  }, [state.status, state.winner, state.turnId, myColor, config.mode, config.roomCode]);
 
   // Chess Clocks tick (100ms precision for <10s tenths display)
   useEffect(() => {
