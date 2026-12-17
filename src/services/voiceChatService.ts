@@ -1,15 +1,18 @@
 import {
-  addVoicePairCandidate,
-  clearVoicePairSignaling,
+  DataSnapshot,
+  get,
+  off,
+  onDisconnect,
+  onValue,
+  push,
+  ref,
+  set,
+  Unsubscribe,
+} from 'firebase/database';
+import {
+  getFirebaseDb,
   getOrCreatePlayerId,
-  getVoicePairKey,
-  initVoicePairAsCallerOffer,
-  removeVoicePeerState,
-  setVoicePairAnswer,
-  setVoicePeerState,
-  subscribeToVoicePairSignaling,
-  subscribeToVoicePeers,
-  VoicePairSignalingData,
+  isFirebaseConnected,
   VoicePeerState,
 } from './roomService';
 
@@ -30,6 +33,7 @@ export interface VoiceChatSnapshot {
   micActive: boolean;
   localSpeaking: boolean;
   remoteSpeaking: boolean;
+  remotePeerCount: number;
   peers: Record<string, VoicePeerState>;
   remoteStreams: RemoteAudioStreamItem[];
   error: string;
@@ -42,14 +46,21 @@ export interface VoicePairRole {
   calleeId: string;
 }
 
-export function resolveVoicePairRole(myId: string, peerId: string): VoicePairRole {
-  const [callerId, calleeId] = [myId, peerId].sort();
-  return {
-    pairKey: getVoicePairKey(callerId, calleeId),
-    isCaller: myId === callerId,
-    callerId,
-    calleeId,
-  };
+interface VoiceSignalSdp {
+  sdp: string;
+  from: string;
+  ts: number;
+}
+
+interface VoiceSignalNode {
+  offer?: VoiceSignalSdp;
+  answer?: VoiceSignalSdp;
+  candidates?: Record<string, Record<string, RTCIceCandidateInit>>;
+}
+
+interface VoicePeerDbRecord extends VoicePeerState {
+  joinedAt?: number;
+  isMicOn?: boolean;
 }
 
 interface PeerConnectionEntry {
@@ -58,31 +69,43 @@ interface PeerConnectionEntry {
   isCaller: boolean;
   pc: RTCPeerConnection | null;
   transceiver: RTCRtpTransceiver | null;
-  localSessionId: string;
-  remoteOfferSessionId: string;
-  appliedAnswerSessionId: string;
+  localOfferTs: number;
+  remoteOfferTs: number;
+  appliedAnswerTs: number;
+  iceRestarted: boolean;
   seenCandidateKeys: Set<string>;
-  pendingRemoteIce: RTCIceCandidateInit[];
+  pendingCandidates: RTCIceCandidateInit[];
   remoteStream: MediaStream | null;
   remoteSpeaking: boolean;
-  unsubSignaling: (() => void) | null;
+  detachSignalListener: (() => void) | null;
   reconnectTimer: number | null;
 }
 
-function makeSessionId(): string {
-  return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+export function getVoiceSignalPairKey(idA: string, idB: string): string {
+  return [idA, idB].sort().join('__');
+}
+
+export function resolveVoicePairRole(myId: string, peerId: string): VoicePairRole {
+  const [callerId, calleeId] = [myId, peerId].sort();
+  return {
+    pairKey: getVoiceSignalPairKey(callerId, calleeId),
+    isCaller: myId === callerId,
+    callerId,
+    calleeId,
+  };
 }
 
 export class VoiceChatEngine {
   private roomCode: string;
   private playerName: string;
   private myId: string;
+  private joinedAt: number;
 
   private localStream: MediaStream | null = null;
   private peerEntries = new Map<string, PeerConnectionEntry>();
   private latestPeers: Record<string, VoicePeerState> = {};
 
-  private unsubPeers: (() => void) | null = null;
+  private detachPeersListener: (() => void) | null = null;
   private audioCtx: AudioContext | null = null;
   private localAnalyserTimer: number | null = null;
   private remoteMonitors = new Map<string, { source: MediaStreamAudioSourceNode; timer: number }>();
@@ -98,34 +121,20 @@ export class VoiceChatEngine {
     this.roomCode = roomCode.trim().toUpperCase();
     this.playerName = playerName.trim() || 'Player';
     this.myId = getOrCreatePlayerId();
+    this.joinedAt = Date.now();
 
-    // Register presence immediately (muted by default; zero unprompted mic popup)
-    void setVoicePeerState(this.roomCode, {
-      name: this.playerName,
-      micActive: false,
-      speaking: false,
-      updatedAt: Date.now(),
-    });
-
-    this.unsubPeers = subscribeToVoicePeers(this.roomCode, (peers) => {
-      if (this.destroyed) return;
-      this.latestPeers = peers || {};
-      this.syncPeerMesh(this.latestPeers);
-      this.emitSnapshot();
-    });
+    if (this.roomCode && isFirebaseConnected()) {
+      void this.writeMyPeerPresence(false, false);
+      this.subscribePeers();
+    }
   }
 
   public updatePlayerName(name: string): void {
     const clean = name.trim() || 'Player';
     if (clean === this.playerName) return;
     this.playerName = clean;
-    if (!this.destroyed) {
-      void setVoicePeerState(this.roomCode, {
-        name: this.playerName,
-        micActive: this.micActive,
-        speaking: this.localSpeaking,
-        updatedAt: Date.now(),
-      });
+    if (!this.destroyed && this.roomCode && isFirebaseConnected()) {
+      void this.writeMyPeerPresence(this.micActive, this.localSpeaking);
     }
   }
 
@@ -150,14 +159,18 @@ export class VoiceChatEngine {
       }
     }
 
+    const remotePeerIds = Object.keys(this.latestPeers).filter(
+      (id) => id && id !== this.myId
+    );
     const remotePeerFlagSpeaking = Object.values(this.latestPeers).some(
-      (p) => p && p.id !== this.myId && p.micActive && p.speaking
+      (p) => p && p.id !== this.myId && (p.micActive || (p as VoicePeerDbRecord).isMicOn) && p.speaking
     );
 
     return {
       micActive: this.micActive,
       localSpeaking: this.localSpeaking,
       remoteSpeaking: remoteAudioSpeaking || remotePeerFlagSpeaking,
+      remotePeerCount: remotePeerIds.length,
       peers: this.latestPeers,
       remoteStreams,
       error: this.error,
@@ -172,9 +185,11 @@ export class VoiceChatEngine {
   }
 
   public resumeAudioContext(): void {
+    const ctx = this.getOrCreateAudioContext();
+    if (!ctx) return;
     try {
-      if (this.audioCtx && this.audioCtx.state === 'suspended') {
-        void this.audioCtx.resume().catch(() => {});
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
       }
     } catch {
       // ignore resume errors
@@ -217,17 +232,18 @@ export class VoiceChatEngine {
           track.enabled = false;
         });
       }
-      await setVoicePeerState(this.roomCode, {
-        name: this.playerName,
-        micActive: false,
-        speaking: false,
-        updatedAt: Date.now(),
-      });
+      await this.writeMyPeerPresence(false, false);
       this.emitSnapshot();
       return true;
     }
 
-    // Acquire microphone stream once if not yet acquired (or if previous tracks ended)
+    if (!isFirebaseConnected() || !getFirebaseDb()) {
+      this.micActive = false;
+      this.error = 'يلزم الاتصال بالإنترنت لتشغيل الصوت';
+      this.emitSnapshot();
+      return false;
+    }
+
     const hasLiveTrack = Boolean(
       this.localStream &&
         this.localStream.getAudioTracks().some((t) => t.readyState === 'live')
@@ -235,7 +251,8 @@ export class VoiceChatEngine {
 
     if (!hasLiveTrack) {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-        this.error = 'المتصفح لا يدعم الميكروفون المباشر في هذه البيئة.';
+        this.micActive = false;
+        this.error = 'اسمح بإذن المايكروفون وتأكد من فتح اللعبة عبر HTTPS';
         this.emitSnapshot();
         return false;
       }
@@ -256,7 +273,7 @@ export class VoiceChatEngine {
         this.startLocalSpeakingMonitor(stream);
       } catch {
         this.micActive = false;
-        this.error = 'يرجى السماح بصلاحية الميكروفون للتحدث بالصوت.';
+        this.error = 'اسمح بإذن المايكروفون وتأكد من فتح اللعبة عبر HTTPS';
         this.emitSnapshot();
         return false;
       }
@@ -265,7 +282,7 @@ export class VoiceChatEngine {
     const audioTrack = this.localStream?.getAudioTracks()[0] || null;
     if (!audioTrack) {
       this.micActive = false;
-      this.error = 'لم يتم العثور على ميكروفون متاح.';
+      this.error = 'اسمح بإذن المايكروفون وتأكد من فتح اللعبة عبر HTTPS';
       this.emitSnapshot();
       return false;
     }
@@ -274,15 +291,8 @@ export class VoiceChatEngine {
     this.micActive = true;
     this.resumeAudioContext();
 
-    // Attach/replace track across all existing peer connections seamlessly
     await this.attachLocalTrackToAllPeers(audioTrack);
-
-    await setVoicePeerState(this.roomCode, {
-      name: this.playerName,
-      micActive: true,
-      speaking: this.localSpeaking,
-      updatedAt: Date.now(),
-    });
+    await this.writeMyPeerPresence(true, this.localSpeaking);
     this.emitSnapshot();
     return true;
   }
@@ -296,13 +306,58 @@ export class VoiceChatEngine {
     if (muted && this.localSpeaking) {
       this.localSpeaking = false;
     }
-    void setVoicePeerState(this.roomCode, {
-      name: this.playerName,
-      micActive: !muted,
-      speaking: muted ? false : this.localSpeaking,
-      updatedAt: Date.now(),
-    });
+    void this.writeMyPeerPresence(!muted, muted ? false : this.localSpeaking);
     this.emitSnapshot();
+  }
+
+  private async writeMyPeerPresence(isMicOn: boolean, speaking: boolean): Promise<void> {
+    if (this.destroyed || !this.roomCode || !isFirebaseConnected()) return;
+    const db = getFirebaseDb();
+    if (!db) return;
+
+    const peerRef = ref(db, `rooms/${this.roomCode}/voicePeers/${this.myId}`);
+    onDisconnect(peerRef).remove().catch(() => {});
+
+    const payload: VoicePeerDbRecord = {
+      id: this.myId,
+      name: this.playerName,
+      joinedAt: this.joinedAt,
+      isMicOn,
+      micActive: isMicOn,
+      speaking,
+      updatedAt: Date.now(),
+    };
+    await set(peerRef, payload).catch(() => {});
+  }
+
+  private subscribePeers(): void {
+    const db = getFirebaseDb();
+    if (!db || !this.roomCode) return;
+
+    const peersRef = ref(db, `rooms/${this.roomCode}/voicePeers`);
+    const unsub: Unsubscribe = onValue(peersRef, (snap: DataSnapshot) => {
+      if (this.destroyed) return;
+      const raw = (snap.exists() ? snap.val() : {}) as Record<string, VoicePeerDbRecord>;
+      const normalized: Record<string, VoicePeerState> = {};
+      for (const [id, peer] of Object.entries(raw)) {
+        if (!peer) continue;
+        normalized[id] = {
+          id: peer.id || id,
+          name: peer.name || 'Player',
+          micActive: Boolean(peer.isMicOn ?? peer.micActive),
+          speaking: Boolean(peer.speaking),
+          updatedAt: Number(peer.updatedAt) || Date.now(),
+        };
+      }
+      this.latestPeers = normalized;
+      this.syncPeerMesh(normalized);
+      this.emitSnapshot();
+    });
+
+    this.detachPeersListener = () => {
+      off(peersRef);
+      unsub();
+    };
   }
 
   private async attachLocalTrackToAllPeers(track: MediaStreamTrack): Promise<void> {
@@ -338,14 +393,12 @@ export class VoiceChatEngine {
       Object.keys(peers).filter((id) => id && id !== this.myId)
     );
 
-    // Tear down disconnected peers and clear stale signaling
     for (const peerId of Array.from(this.peerEntries.keys())) {
       if (!activeRemoteIds.has(peerId)) {
         this.teardownPeer(peerId, true);
       }
     }
 
-    // Create deterministic pair connections for all newly discovered peers
     for (const peerId of activeRemoteIds) {
       if (!this.peerEntries.has(peerId)) {
         this.setupPeerPair(peerId);
@@ -355,38 +408,43 @@ export class VoiceChatEngine {
 
   private setupPeerPair(peerId: string): void {
     if (typeof RTCPeerConnection === 'undefined' || this.destroyed) return;
-    const role = resolveVoicePairRole(this.myId, peerId);
+    const db = getFirebaseDb();
+    if (!db) return;
 
+    const role = resolveVoicePairRole(this.myId, peerId);
     const entry: PeerConnectionEntry = {
       peerId,
       pairKey: role.pairKey,
       isCaller: role.isCaller,
       pc: null,
       transceiver: null,
-      localSessionId: '',
-      remoteOfferSessionId: '',
-      appliedAnswerSessionId: '',
+      localOfferTs: 0,
+      remoteOfferTs: 0,
+      appliedAnswerTs: 0,
+      iceRestarted: false,
       seenCandidateKeys: new Set(),
-      pendingRemoteIce: [],
+      pendingCandidates: [],
       remoteStream: null,
       remoteSpeaking: false,
-      unsubSignaling: null,
+      detachSignalListener: null,
       reconnectTimer: null,
     };
 
     this.peerEntries.set(peerId, entry);
 
-    entry.unsubSignaling = subscribeToVoicePairSignaling(
-      this.roomCode,
-      role.pairKey,
-      (data) => {
-        if (this.destroyed || !this.peerEntries.has(peerId)) return;
-        void this.handleSignalingSnapshot(entry, data);
-      }
-    );
+    const signalRef = ref(db, `rooms/${this.roomCode}/voiceSignals/${role.pairKey}`);
+    const unsub = onValue(signalRef, (snap) => {
+      if (this.destroyed || !this.peerEntries.has(peerId)) return;
+      const val = (snap.exists() ? snap.val() : null) as VoiceSignalNode | null;
+      void this.handleSignalingSnapshot(entry, val);
+    });
+    entry.detachSignalListener = () => {
+      off(signalRef);
+      unsub();
+    };
 
     if (entry.isCaller) {
-      void this.startCallerOffer(entry);
+      void this.startCallerOffer(entry, false);
     }
   }
 
@@ -401,21 +459,21 @@ export class VoiceChatEngine {
     this.stopRemoteSpeakingMonitor(entry.peerId);
     entry.remoteStream = null;
     entry.remoteSpeaking = false;
-    entry.pendingRemoteIce = [];
+    entry.pendingCandidates = [];
 
     const pc = new RTCPeerConnection(ICE_SERVERS);
     entry.pc = pc;
     entry.transceiver = null;
 
     pc.onicecandidate = (ev) => {
-      if (ev.candidate && !this.destroyed) {
-        void addVoicePairCandidate(
-          this.roomCode,
-          entry.pairKey,
-          this.myId,
-          ev.candidate.toJSON()
-        );
-      }
+      if (!ev.candidate || this.destroyed) return;
+      const db = getFirebaseDb();
+      if (!db) return;
+      const candBucketRef = ref(
+        db,
+        `rooms/${this.roomCode}/voiceSignals/${entry.pairKey}/candidates/${this.myId}`
+      );
+      void push(candBucketRef, ev.candidate.toJSON()).catch(() => {});
     };
 
     pc.ontrack = (ev) => {
@@ -428,6 +486,25 @@ export class VoiceChatEngine {
       this.emitSnapshot();
     };
 
+    pc.oniceconnectionstatechange = () => {
+      if (this.destroyed) return;
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        entry.iceRestarted = false;
+      } else if (pc.iceConnectionState === 'failed' && !entry.iceRestarted) {
+        entry.iceRestarted = true;
+        try {
+          if (typeof pc.restartIce === 'function') {
+            pc.restartIce();
+          }
+        } catch {
+          // ignore unsupported restartIce
+        }
+        if (entry.isCaller && this.latestPeers[entry.peerId]) {
+          void this.startCallerOffer(entry, true);
+        }
+      }
+    };
+
     pc.onconnectionstatechange = () => {
       if (this.destroyed) return;
       if (pc.connectionState === 'failed') {
@@ -435,7 +512,7 @@ export class VoiceChatEngine {
           entry.reconnectTimer = window.setTimeout(() => {
             entry.reconnectTimer = null;
             if (!this.destroyed && this.latestPeers[entry.peerId]) {
-              void this.startCallerOffer(entry);
+              void this.startCallerOffer(entry, false);
             }
           }, 1200);
         }
@@ -445,71 +522,90 @@ export class VoiceChatEngine {
     return pc;
   }
 
-  private async startCallerOffer(entry: PeerConnectionEntry): Promise<void> {
+  private async startCallerOffer(
+    entry: PeerConnectionEntry,
+    iceRestart: boolean
+  ): Promise<void> {
     if (this.destroyed || typeof RTCPeerConnection === 'undefined') return;
-    try {
-      const sessionId = makeSessionId();
-      entry.localSessionId = sessionId;
-      entry.appliedAnswerSessionId = '';
-      entry.seenCandidateKeys.clear();
+    const db = getFirebaseDb();
+    if (!db) return;
 
-      const pc = this.createPeerConnectionForEntry(entry);
-      const transceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
-      entry.transceiver = transceiver;
+    try {
+      const ts = Date.now();
+      entry.localOfferTs = ts;
+      entry.appliedAnswerTs = 0;
+
+      let pc = entry.pc;
+      let transceiver = entry.transceiver;
+      if (!iceRestart || !pc) {
+        entry.seenCandidateKeys.clear();
+        pc = this.createPeerConnectionForEntry(entry);
+        transceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+        entry.transceiver = transceiver;
+      } else if (!transceiver) {
+        transceiver =
+          pc
+            .getTransceivers()
+            .find((t) => t.receiver.track?.kind === 'audio' || t.sender.track?.kind === 'audio') ||
+          pc.addTransceiver('audio', { direction: 'sendrecv' });
+        entry.transceiver = transceiver;
+      }
 
       const localTrack = this.localStream?.getAudioTracks()[0] || null;
-      if (localTrack) {
+      if (localTrack && transceiver) {
         localTrack.enabled = this.micActive;
         await transceiver.sender.replaceTrack(localTrack);
       }
 
-      const offer = await pc.createOffer();
+      const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
       await pc.setLocalDescription(offer);
       if (!offer.sdp || this.destroyed) return;
 
-      await initVoicePairAsCallerOffer(this.roomCode, entry.pairKey, {
-        type: 'offer',
-        sdp: offer.sdp,
-        fromId: this.myId,
-        sessionId,
-        updatedAt: Date.now(),
-      });
+      const pairRef = ref(db, `rooms/${this.roomCode}/voiceSignals/${entry.pairKey}`);
+      onDisconnect(pairRef).remove().catch(() => {});
+      await set(pairRef, {
+        offer: {
+          sdp: offer.sdp,
+          from: this.myId,
+          ts,
+        },
+      }).catch(() => {});
     } catch {
-      // transient failure; peer disconnect/reconnect will recover
+      // transient SDP failure; peer reconnect will recover
     }
   }
 
   private async handleSignalingSnapshot(
     entry: PeerConnectionEntry,
-    data: VoicePairSignalingData | null
+    data: VoiceSignalNode | null
   ): Promise<void> {
     if (!data || this.destroyed) return;
+    const db = getFirebaseDb();
+    if (!db) return;
 
     try {
       if (entry.isCaller) {
-        // Caller awaits Answer matching current offer session
         if (
           data.answer &&
-          data.answer.fromId === entry.peerId &&
-          data.answer.sessionId === entry.localSessionId &&
-          entry.appliedAnswerSessionId !== data.answer.sessionId &&
+          data.answer.from === entry.peerId &&
+          data.answer.ts === entry.localOfferTs &&
+          entry.appliedAnswerTs !== data.answer.ts &&
           entry.pc &&
           entry.pc.signalingState === 'have-local-offer'
         ) {
-          entry.appliedAnswerSessionId = data.answer.sessionId;
+          entry.appliedAnswerTs = data.answer.ts;
           await entry.pc.setRemoteDescription(
             new RTCSessionDescription({ type: 'answer', sdp: data.answer.sdp })
           );
-          await this.flushPendingIce(entry);
+          await this.flushPendingCandidates(entry);
         }
       } else {
-        // Callee awaits Offer from Caller
         if (
           data.offer &&
-          data.offer.fromId === entry.peerId &&
-          data.offer.sessionId !== entry.remoteOfferSessionId
+          data.offer.from === entry.peerId &&
+          data.offer.ts !== entry.remoteOfferTs
         ) {
-          entry.remoteOfferSessionId = data.offer.sessionId;
+          entry.remoteOfferTs = data.offer.ts;
           entry.seenCandidateKeys.clear();
 
           const pc = this.createPeerConnectionForEntry(entry);
@@ -537,20 +633,22 @@ export class VoiceChatEngine {
           await pc.setLocalDescription(answer);
           if (!answer.sdp || this.destroyed) return;
 
-          await setVoicePairAnswer(this.roomCode, entry.pairKey, {
-            type: 'answer',
-            sdp: answer.sdp,
-            fromId: this.myId,
-            sessionId: data.offer.sessionId,
-            updatedAt: Date.now(),
-          });
+          const pairRef = ref(db, `rooms/${this.roomCode}/voiceSignals/${entry.pairKey}`);
+          onDisconnect(pairRef).remove().catch(() => {});
+          await set(
+            ref(db, `rooms/${this.roomCode}/voiceSignals/${entry.pairKey}/answer`),
+            {
+              sdp: answer.sdp,
+              from: this.myId,
+              ts: data.offer.ts,
+            }
+          ).catch(() => {});
 
-          await this.flushPendingIce(entry);
+          await this.flushPendingCandidates(entry);
         }
       }
 
-      // Process remote ICE candidates
-      const remoteBucket = data[`candidates_${entry.peerId}`];
+      const remoteBucket = data.candidates?.[entry.peerId];
       if (remoteBucket && typeof remoteBucket === 'object') {
         for (const [key, candidate] of Object.entries(remoteBucket)) {
           if (!candidate || entry.seenCandidateKeys.has(key)) continue;
@@ -559,7 +657,7 @@ export class VoiceChatEngine {
           if (entry.pc && entry.pc.remoteDescription) {
             await entry.pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
           } else {
-            entry.pendingRemoteIce.push(candidate);
+            entry.pendingCandidates.push(candidate);
           }
         }
       }
@@ -568,10 +666,10 @@ export class VoiceChatEngine {
     }
   }
 
-  private async flushPendingIce(entry: PeerConnectionEntry): Promise<void> {
-    if (!entry.pc || entry.pendingRemoteIce.length === 0) return;
-    const queued = entry.pendingRemoteIce;
-    entry.pendingRemoteIce = [];
+  private async flushPendingCandidates(entry: PeerConnectionEntry): Promise<void> {
+    if (!entry.pc || entry.pendingCandidates.length === 0) return;
+    const queued = entry.pendingCandidates;
+    entry.pendingCandidates = [];
     for (const c of queued) {
       await entry.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
     }
@@ -606,12 +704,7 @@ export class VoiceChatEngine {
         const nextSpeaking = avg > 14;
         if (nextSpeaking !== this.localSpeaking) {
           this.localSpeaking = nextSpeaking;
-          void setVoicePeerState(this.roomCode, {
-            name: this.playerName,
-            micActive: true,
-            speaking: nextSpeaking,
-            updatedAt: Date.now(),
-          });
+          void this.writeMyPeerPresence(true, nextSpeaking);
           this.emitSnapshot();
         }
       }, 160);
@@ -671,7 +764,7 @@ export class VoiceChatEngine {
     this.remoteMonitors.delete(peerId);
   }
 
-  private teardownPeer(peerId: string, clearSignaling: boolean): void {
+  private teardownPeer(peerId: string, clearSignals: boolean): void {
     const entry = this.peerEntries.get(peerId);
     if (!entry) return;
     this.peerEntries.delete(peerId);
@@ -680,8 +773,8 @@ export class VoiceChatEngine {
       window.clearTimeout(entry.reconnectTimer);
       entry.reconnectTimer = null;
     }
-    entry.unsubSignaling?.();
-    entry.unsubSignaling = null;
+    entry.detachSignalListener?.();
+    entry.detachSignalListener = null;
     this.stopRemoteSpeakingMonitor(peerId);
 
     if (entry.pc) {
@@ -695,8 +788,44 @@ export class VoiceChatEngine {
     entry.remoteStream = null;
     entry.remoteSpeaking = false;
 
-    if (clearSignaling) {
-      void clearVoicePairSignaling(this.roomCode, entry.pairKey);
+    if (clearSignals) {
+      const db = getFirebaseDb();
+      if (db && this.roomCode) {
+        void set(ref(db, `rooms/${this.roomCode}/voiceSignals/${entry.pairKey}`), null).catch(
+          () => {}
+        );
+      }
+    }
+  }
+
+  private async cleanupFirebasePresenceAndSignals(): Promise<void> {
+    const db = getFirebaseDb();
+    if (!db || !this.roomCode || !isFirebaseConnected()) return;
+
+    await set(ref(db, `rooms/${this.roomCode}/voicePeers/${this.myId}`), null).catch(() => {});
+
+    try {
+      const peersSnap = await get(ref(db, `rooms/${this.roomCode}/voicePeers`));
+      const remainingPeers = peersSnap.exists()
+        ? Object.keys((peersSnap.val() as Record<string, unknown>) || {})
+        : [];
+      if (remainingPeers.length === 0) {
+        await set(ref(db, `rooms/${this.roomCode}/voiceSignals`), null).catch(() => {});
+        return;
+      }
+      const signalsSnap = await get(ref(db, `rooms/${this.roomCode}/voiceSignals`));
+      if (signalsSnap.exists()) {
+        const allPairs = (signalsSnap.val() as Record<string, unknown>) || {};
+        await Promise.all(
+          Object.keys(allPairs)
+            .filter((pairKey) => pairKey.split('__').includes(this.myId))
+            .map((pairKey) =>
+              set(ref(db, `rooms/${this.roomCode}/voiceSignals/${pairKey}`), null).catch(() => {})
+            )
+        );
+      }
+    } catch {
+      // ignore teardown cleanup errors
     }
   }
 
@@ -706,8 +835,8 @@ export class VoiceChatEngine {
     this.micActive = false;
     this.localSpeaking = false;
 
-    this.unsubPeers?.();
-    this.unsubPeers = null;
+    this.detachPeersListener?.();
+    this.detachPeersListener = null;
 
     for (const peerId of Array.from(this.peerEntries.keys())) {
       this.teardownPeer(peerId, true);
@@ -727,15 +856,13 @@ export class VoiceChatEngine {
       this.audioCtx = null;
     }
 
-    void removeVoicePeerState(this.roomCode);
+    void this.cleanupFirebasePresenceAndSignals();
     this.listeners.clear();
   }
 }
 
 // ============================================================================
 // REF-COUNTED SHARED SESSION MANAGER
-// Enables seamless handover from Waiting Room -> Live Game and keeps
-// FloatingVoiceControls + GameSocialDrawer synchronized on one peer mesh.
 // ============================================================================
 
 interface SharedVoiceSlot {
@@ -782,7 +909,6 @@ export function acquireVoiceChatSession(
       if (!cur) return;
       cur.refCount = Math.max(0, cur.refCount - 1);
       if (cur.refCount === 0) {
-        // Short 300ms grace period preserves mic & WebRTC across Waiting Room -> Game swap
         cur.cleanupTimer = window.setTimeout(() => {
           const check = activeVoiceSlots.get(key);
           if (check && check.refCount === 0) {

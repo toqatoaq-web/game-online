@@ -20,6 +20,7 @@ import { PlayerProfileModal } from './components/PlayerProfileModal';
 import { LeaderboardModal } from './components/LeaderboardModal';
 import { DailyRewardModal } from './components/DailyRewardModal';
 import { QuestsAndBadgesModal } from './components/QuestsAndBadgesModal';
+import { FloatingVoiceControls } from './components/FloatingVoiceControls';
 import { PoolGame } from './games/pool/PoolGame';
 import { Tawla31Game } from './games/tawla31/Tawla31Game';
 import { KoutchinaGame } from './games/koutchina/KoutchinaGame';
@@ -193,20 +194,44 @@ export default function App() {
       setRematchEpoch(0);
     };
     const instanceKey = `${activeLaunch.gameId}-${activeLaunch.roomCode || 'offline'}-${rematchEpoch}`;
+    const localPlayerName =
+      activeLaunch.playerNames[activeLaunch.localPlayerIndex ?? 0] ||
+      activeLaunch.playerNames[0] ||
+      profile.nickname ||
+      'Player';
+
+    let gameScreen: React.ReactNode = null;
     switch (activeLaunch.gameId) {
       case 'pool':
-        return <PoolGame key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
+        gameScreen = <PoolGame key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
+        break;
       case 'tawla31':
-        return <Tawla31Game key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
+        gameScreen = <Tawla31Game key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
+        break;
       case 'koutchina':
-        return <KoutchinaGame key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
+        gameScreen = <KoutchinaGame key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
+        break;
       case 'ludo':
-        return <LudoGame key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
+        gameScreen = <LudoGame key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
+        break;
       case 'domino':
-        return <DominoGame key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
+        gameScreen = <DominoGame key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
+        break;
       case 'chess':
-        return <ChessGame key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
+        gameScreen = <ChessGame key={instanceKey} config={activeLaunch} onExit={exitToLobby} />;
+        break;
     }
+
+    return (
+      <>
+        {gameScreen}
+        <FloatingVoiceControls
+          roomCode={activeLaunch.roomCode}
+          playerName={localPlayerName}
+          isOnlineRoom={activeLaunch.mode === 'online' && Boolean(activeLaunch.roomCode)}
+        />
+      </>
+    );
   }
 
   return (

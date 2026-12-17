@@ -29,7 +29,6 @@ import {
 } from '../services/roomService';
 import { recordRecentOpponents } from '../services/playerProfileService';
 import { FloatingSocialBanner, GameSocialDrawer } from './GameSocialDrawer';
-import { FloatingVoiceControls } from './FloatingVoiceControls';
 import { TournamentBracketModal } from './TournamentBracketModal';
 import { VictoryCelebrationCanvas } from './VictoryCelebrationCanvas';
 
@@ -718,18 +717,6 @@ export const GameShell: React.FC<Props> = ({
           onOpenChange={setSocialOpen}
           onSocialMetaChange={setSocialMeta}
         />
-
-        {/* Right-Side Floating Headphone & Mic WebRTC Controls */}
-        {config.mode === 'online' && config.roomCode && (
-          <FloatingVoiceControls
-            roomCode={config.roomCode}
-            playerName={
-              config.playerNames[config.localPlayerIndex ?? 0] ||
-              config.playerNames[0] ||
-              'Player'
-            }
-          />
-        )}
 
         {/* 60 FPS Victory Particle Celebration Canvas Overlay */}
         <VictoryCelebrationCanvas active={Boolean(victoryActive)} />

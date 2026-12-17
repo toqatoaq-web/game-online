@@ -1,15 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { HeadphoneOff, Headphones, Mic, MicOff } from 'lucide-react';
+import { GripHorizontal, HeadphoneOff, Headphones, Mic, MicOff } from 'lucide-react';
 import { soundEngine } from '../utils/soundEngine';
+import { isFirebaseConnected } from '../services/roomService';
 import {
   acquireVoiceChatSession,
   VoiceChatEngine,
   VoiceChatSnapshot,
 } from '../services/voiceChatService';
 
-interface FloatingVoiceControlsProps {
-  roomCode: string;
-  playerName: string;
+export interface FloatingVoiceControlsProps {
+  roomCode?: string;
+  playerName?: string;
+  isOnlineRoom?: boolean;
   zClassName?: string;
 }
 
@@ -17,37 +19,54 @@ const INITIAL_SNAPSHOT: VoiceChatSnapshot = {
   micActive: false,
   localSpeaking: false,
   remoteSpeaking: false,
+  remotePeerCount: 0,
   peers: {},
   remoteStreams: [],
   error: '',
 };
 
 export const FloatingVoiceControls: React.FC<FloatingVoiceControlsProps> = ({
-  roomCode,
-  playerName,
-  zClassName = 'z-40',
+  roomCode = '',
+  playerName = 'Player',
+  isOnlineRoom = Boolean(roomCode),
+  zClassName = 'z-50',
 }) => {
   const [snapshot, setSnapshot] = useState<VoiceChatSnapshot>(INITIAL_SNAPSHOT);
-  const [speakerMuted, setSpeakerMuted] = useState(false);
+  // Starts Muted/Off so the first tap unlocks mobile browser audio inside a user gesture
+  const [isSpeakerOn, setIsSpeakerOn] = useState(false);
   const [micBusy, setMicBusy] = useState(false);
-  const [toastError, setToastError] = useState('');
+  const [toastMsg, setToastMsg] = useState('');
+  const [dragOffsetY, setDragOffsetY] = useState(0);
 
   const engineRef = useRef<VoiceChatEngine | null>(null);
   const audioRefs = useRef<Map<string, HTMLAudioElement>>(new Map());
-  const speakerMutedRef = useRef(speakerMuted);
-  speakerMutedRef.current = speakerMuted;
+  const isSpeakerOnRef = useRef(isSpeakerOn);
+  isSpeakerOnRef.current = isSpeakerOn;
+
+  const dragStateRef = useRef<{
+    active: boolean;
+    startY: number;
+    startOffset: number;
+    moved: boolean;
+  }>({ active: false, startY: 0, startOffset: 0, moved: false });
+
+  const cleanRoomCode = roomCode.trim().toUpperCase();
+  const activeOnlineSession = Boolean(isOnlineRoom && cleanRoomCode);
 
   useEffect(() => {
-    const cleanCode = roomCode.trim().toUpperCase();
-    if (!cleanCode) return;
+    if (!activeOnlineSession || !isFirebaseConnected()) {
+      setSnapshot(INITIAL_SNAPSHOT);
+      setIsSpeakerOn(false);
+      return;
+    }
 
-    const session = acquireVoiceChatSession(cleanCode, playerName);
+    const session = acquireVoiceChatSession(cleanRoomCode, playerName);
     engineRef.current = session.engine;
 
     const unsub = session.engine.subscribe((next) => {
       setSnapshot(next);
       if (next.error) {
-        setToastError(next.error);
+        setToastMsg(next.error);
       }
     });
 
@@ -56,15 +75,15 @@ export const FloatingVoiceControls: React.FC<FloatingVoiceControlsProps> = ({
       engineRef.current = null;
       session.release();
     };
-  }, [roomCode, playerName]);
+  }, [activeOnlineSession, cleanRoomCode, playerName]);
 
   useEffect(() => {
-    if (!toastError) return;
-    const timer = window.setTimeout(() => setToastError(''), 3600);
+    if (!toastMsg) return;
+    const timer = window.setTimeout(() => setToastMsg(''), 3400);
     return () => window.clearTimeout(timer);
-  }, [toastError]);
+  }, [toastMsg]);
 
-  // Synchronize muted state & volume whenever speakerMuted or remoteStreams updates
+  // Keep all mounted <audio> elements synchronized with isSpeakerOn & incoming remote streams
   useEffect(() => {
     const activeIds = new Set(snapshot.remoteStreams.map((item) => item.peerId));
     for (const [peerId, el] of audioRefs.current.entries()) {
@@ -72,63 +91,82 @@ export const FloatingVoiceControls: React.FC<FloatingVoiceControlsProps> = ({
         el.srcObject = null;
         audioRefs.current.delete(peerId);
       } else {
-        el.muted = speakerMuted;
-        el.volume = 1.0;
-        if (!speakerMuted && el.paused && el.srcObject) {
+        el.muted = !isSpeakerOn;
+        el.volume = 1;
+        if (isSpeakerOn && el.paused && el.srcObject) {
           void el.play().catch(() => {});
         }
       }
     }
-  }, [speakerMuted, snapshot.remoteStreams]);
+  }, [isSpeakerOn, snapshot.remoteStreams]);
 
-  const bindAudioElement = (peerId: string, stream: MediaStream) => (el: HTMLAudioElement | null) => {
-    if (!el) {
-      audioRefs.current.delete(peerId);
-      return;
+  const bindAudioElement =
+    (peerId: string, stream: MediaStream) => (el: HTMLAudioElement | null) => {
+      if (!el) {
+        audioRefs.current.delete(peerId);
+        return;
+      }
+      audioRefs.current.set(peerId, el);
+      if (el.srcObject !== stream) {
+        el.srcObject = stream;
+      }
+      el.muted = !isSpeakerOnRef.current;
+      el.volume = 1;
+      if (isSpeakerOnRef.current) {
+        void el.play().catch(() => {});
+      }
+    };
+
+  const checkEnvironmentPreconditions = (): boolean => {
+    if (!activeOnlineSession) {
+      setToastMsg('الصوت المباشر يعمل داخل الغرف الأونلاين فقط');
+      return false;
     }
-    audioRefs.current.set(peerId, el);
-    if (el.srcObject !== stream) {
-      el.srcObject = stream;
+    if (!isFirebaseConnected()) {
+      setToastMsg('يلزم الاتصال بالإنترنت لتشغيل الصوت');
+      return false;
     }
-    el.muted = speakerMutedRef.current;
-    el.volume = 1.0;
-    if (!speakerMutedRef.current) {
-      void el.play().catch(() => {});
-    }
+    return true;
   };
 
   const handleToggleSpeaker = () => {
+    if (dragStateRef.current.moved) return;
     soundEngine.uiClick();
-    const nextMuted = !speakerMuted;
-    setSpeakerMuted(nextMuted);
+    if (!checkEnvironmentPreconditions()) return;
+
+    const nextOn = !isSpeakerOn;
+    setIsSpeakerOn(nextOn);
     engineRef.current?.resumeAudioContext();
 
-    // Synchronously unlock & play every mounted <audio> element inside user tap gesture
+    // Synchronously unlock & play every connected remote <audio> element inside the tap gesture
     audioRefs.current.forEach((el) => {
-      el.muted = nextMuted;
-      if (!nextMuted) {
-        el.volume = 1.0;
+      el.muted = !nextOn;
+      el.volume = 1;
+      if (nextOn) {
         void el.play().catch(() => {});
       }
     });
   };
 
   const handleToggleMic = async () => {
+    if (dragStateRef.current.moved) return;
+    soundEngine.uiClick();
+    if (!checkEnvironmentPreconditions()) return;
+
     const engine = engineRef.current;
     if (!engine || micBusy) return;
-    soundEngine.uiClick();
+
     engine.resumeAudioContext();
 
-    // Also unlock remote <audio> playback on first user audio gesture if unmuted
-    if (!speakerMutedRef.current) {
+    if (isSpeakerOnRef.current) {
       audioRefs.current.forEach((el) => {
         el.muted = false;
-        el.volume = 1.0;
+        el.volume = 1;
         void el.play().catch(() => {});
       });
     }
 
-    setToastError('');
+    setToastMsg('');
     setMicBusy(true);
     try {
       await engine.setMicEnabled(!snapshot.micActive);
@@ -137,13 +175,42 @@ export const FloatingVoiceControls: React.FC<FloatingVoiceControlsProps> = ({
     }
   };
 
-  const remoteIsSpeaking = !speakerMuted && snapshot.remoteSpeaking;
-  const micOn = snapshot.micActive;
-  const localIsSpeaking = micOn && snapshot.localSpeaking;
+  const handleDragPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragStateRef.current = {
+      active: true,
+      startY: e.clientY,
+      startOffset: dragOffsetY,
+      moved: false,
+    };
+  };
+
+  const handleDragPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (!dragStateRef.current.active) return;
+    const deltaY = e.clientY - dragStateRef.current.startY;
+    if (Math.abs(deltaY) > 6) {
+      dragStateRef.current.moved = true;
+    }
+    const maxOffset =
+      typeof window !== 'undefined' ? Math.max(80, Math.floor(window.innerHeight * 0.28)) : 140;
+    const clamped = Math.max(-maxOffset, Math.min(maxOffset, dragStateRef.current.startOffset + deltaY));
+    setDragOffsetY(clamped);
+  };
+
+  const handleDragPointerEnd = () => {
+    dragStateRef.current.active = false;
+    window.setTimeout(() => {
+      dragStateRef.current.moved = false;
+    }, 0);
+  };
+
+  const isMicOn = snapshot.micActive;
+  const remoteIsSpeaking = isSpeakerOn && snapshot.remoteSpeaking;
+  const localIsSpeaking = isMicOn && snapshot.localSpeaking;
 
   return (
     <>
-      {/* Real hidden <audio> elements managed by React for reliable iOS/Android playback */}
+      {/* Real hidden <audio> elements managed by React for reliable mobile playback */}
       <div className="sr-only" aria-hidden="true">
         {snapshot.remoteStreams.map((item) => (
           <audio
@@ -156,72 +223,99 @@ export const FloatingVoiceControls: React.FC<FloatingVoiceControlsProps> = ({
       </div>
 
       <div
-        className={`fixed right-2 top-1/2 -translate-y-1/2 ${zClassName} flex flex-col items-end gap-3 pointer-events-none`}
+        className={`fixed right-2 top-1/2 -translate-y-1/2 ${zClassName} flex flex-col items-center gap-3 pointer-events-none`}
+        style={{
+          right: 'calc(env(safe-area-inset-right, 0px) + 8px)',
+          marginTop: `${dragOffsetY}px`,
+        }}
       >
-        {toastError && (
-          <div className="pointer-events-auto mr-1 max-w-[210px] rounded-xl glass-panel border border-rose-400/50 bg-slate-950/90 px-3 py-1.5 text-[11px] font-semibold text-rose-200 shadow-lg text-right">
-            {toastError}
+        {toastMsg && (
+          <div
+            dir="rtl"
+            className="pointer-events-auto absolute right-14 top-1/2 -translate-y-1/2 w-max max-w-[230px] rounded-xl border border-amber-400/45 bg-slate-950/95 px-3 py-2 text-[11px] font-semibold text-amber-100 shadow-2xl backdrop-blur-md text-right"
+          >
+            {toastMsg}
           </div>
         )}
 
-        <div className="pointer-events-auto flex flex-col gap-3">
-          {/* Top Button: Headphone / Speaker Toggle (Unmuted by default) */}
-          <button
-            type="button"
-            onClick={handleToggleSpeaker}
-            aria-label={speakerMuted ? 'تشغيل السماعة' : 'كتم السماعة'}
-            aria-pressed={speakerMuted}
-            title={speakerMuted ? 'السماعة مكتومة - اضغط للتشغيل' : 'سماع الصوت - اضغط للكتم'}
-            className={`relative w-[46px] h-[46px] min-w-[44px] min-h-[44px] rounded-full glass-panel flex items-center justify-center border transition-all duration-200 cursor-pointer active:scale-95 ${
-              speakerMuted
-                ? 'border-rose-500/70 bg-rose-950/80 text-rose-300 shadow-[0_4px_14px_rgba(244,63,94,0.3)]'
-                : remoteIsSpeaking
-                ? 'border-emerald-400 bg-emerald-950/80 text-emerald-200 ring-2 ring-emerald-400/80 shadow-[0_0_18px_rgba(52,211,153,0.9)]'
-                : 'border-cyan-400/75 bg-slate-900/85 text-cyan-200 shadow-[0_0_14px_rgba(34,211,238,0.4)] hover:border-emerald-300'
-            }`}
-          >
-            {speakerMuted ? (
-              <HeadphoneOff className="w-5 h-5" />
-            ) : (
-              <Headphones className="w-5 h-5" />
-            )}
-            {remoteIsSpeaking && (
-              <span className="pointer-events-none absolute -inset-1 rounded-full border border-emerald-400/70 animate-ping" />
-            )}
-          </button>
+        {/* Vertical Drag Handle for shifting the stack away from sliders if needed */}
+        <button
+          type="button"
+          onPointerDown={handleDragPointerDown}
+          onPointerMove={handleDragPointerMove}
+          onPointerUp={handleDragPointerEnd}
+          onPointerCancel={handleDragPointerEnd}
+          aria-label="تحريك أزرار الصوت"
+          title="اسحب للأعلى أو الأسفل لتحريك الأزرار"
+          className="pointer-events-auto w-8 h-4 rounded-full bg-slate-900/75 border border-white/15 text-slate-400 hover:text-slate-200 flex items-center justify-center touch-none cursor-grab active:cursor-grabbing shadow"
+        >
+          <GripHorizontal className="w-3.5 h-3.5" />
+        </button>
 
-          {/* Bottom Button: Microphone Toggle (Muted by default) */}
-          <button
-            type="button"
-            onClick={() => void handleToggleMic()}
-            disabled={micBusy}
-            aria-label={micOn ? 'كتم المايك' : 'تشغيل المايك'}
-            aria-pressed={micOn}
-            title={micOn ? 'المايك مفتوح - اضغط للكتم' : 'المايك مكتوم - اضغط للتحدث'}
-            className={`relative w-[46px] h-[46px] min-w-[44px] min-h-[44px] rounded-full glass-panel flex items-center justify-center border transition-all duration-200 cursor-pointer active:scale-95 disabled:opacity-60 ${
-              micOn
-                ? localIsSpeaking
-                  ? 'border-emerald-300 bg-emerald-900/85 text-emerald-100 ring-2 ring-emerald-300 shadow-[0_0_20px_rgba(52,211,153,0.95)]'
-                  : 'border-emerald-400/90 bg-emerald-950/80 text-emerald-200 ring-2 ring-emerald-400/55 shadow-[0_0_14px_rgba(52,211,153,0.55)]'
-                : 'border-rose-500/45 bg-slate-900/85 text-rose-300 hover:border-rose-400/75 shadow-[0_4px_14px_rgba(15,23,42,0.65)]'
+        {/* 1. Top Button: Headphone / Speaker Toggle (Starts Muted/Off) */}
+        <button
+          type="button"
+          onClick={handleToggleSpeaker}
+          aria-label={isSpeakerOn ? 'ميوت السماعة' : 'سماع الجميع'}
+          aria-pressed={isSpeakerOn}
+          title={isSpeakerOn ? 'ميوت السماعة' : 'سماع الجميع'}
+          className={`pointer-events-auto min-w-[46px] min-h-[46px] w-[46px] h-[46px] rounded-full backdrop-blur-md shadow-lg border transition-all active:scale-95 flex items-center justify-center relative cursor-pointer ${
+            isSpeakerOn
+              ? remoteIsSpeaking
+                ? 'border-emerald-300 bg-emerald-950/85 text-emerald-100 ring-2 ring-emerald-400/80 shadow-[0_0_18px_rgba(52,211,153,0.85)]'
+                : 'border-cyan-400/85 bg-cyan-950/75 text-cyan-200 shadow-[0_0_14px_rgba(34,211,238,0.45)]'
+              : 'border-rose-500/65 bg-rose-950/80 text-rose-300 shadow-[0_4px_14px_rgba(244,63,94,0.28)]'
+          }`}
+        >
+          {isSpeakerOn ? (
+            <Headphones className="w-5 h-5" />
+          ) : (
+            <HeadphoneOff className="w-5 h-5" />
+          )}
+
+          {/* Connected remote peer count badge */}
+          <span
+            className={`absolute -top-1 -left-1 min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold font-mono-tabular flex items-center justify-center border border-slate-950 shadow ${
+              snapshot.remotePeerCount > 0
+                ? 'bg-emerald-400 text-slate-950'
+                : 'bg-slate-800 text-slate-300'
             }`}
           >
-            {micOn ? (
-              <Mic className="w-5 h-5" />
-            ) : (
-              <MicOff className="w-5 h-5" />
-            )}
-            {micOn && (
-              <span
-                className={`pointer-events-none absolute -inset-1 rounded-full border ${
-                  localIsSpeaking
-                    ? 'border-emerald-300 animate-ping'
-                    : 'border-emerald-400/50 animate-pulse'
-                }`}
-              />
-            )}
-          </button>
-        </div>
+            {snapshot.remotePeerCount}
+          </span>
+
+          {remoteIsSpeaking && (
+            <span className="pointer-events-none absolute -inset-1 rounded-full border border-emerald-400/75 animate-ping" />
+          )}
+        </button>
+
+        {/* 2. Bottom Button: Microphone Toggle (Starts Muted/Off) */}
+        <button
+          type="button"
+          onClick={() => void handleToggleMic()}
+          disabled={micBusy}
+          aria-label={isMicOn ? 'ميوت المايك' : 'فتح المايك'}
+          aria-pressed={isMicOn}
+          title={isMicOn ? 'ميوت المايك' : 'فتح المايك'}
+          className={`pointer-events-auto min-w-[46px] min-h-[46px] w-[46px] h-[46px] rounded-full backdrop-blur-md shadow-lg border transition-all active:scale-95 flex items-center justify-center relative cursor-pointer disabled:opacity-60 ${
+            isMicOn
+              ? localIsSpeaking
+                ? 'border-emerald-300 bg-emerald-900/90 text-emerald-100 ring-2 ring-emerald-300 shadow-[0_0_20px_rgba(52,211,153,0.95)]'
+                : 'border-emerald-400/90 bg-emerald-950/85 text-emerald-200 ring-2 ring-emerald-400/60 shadow-[0_0_14px_rgba(52,211,153,0.55)]'
+              : 'border-rose-500/65 bg-rose-950/80 text-rose-300 hover:border-rose-400'
+          }`}
+        >
+          {isMicOn ? <Mic className="w-5 h-5" /> : <MicOff className="w-5 h-5" />}
+          {isMicOn && (
+            <span
+              className={`pointer-events-none absolute -inset-1 rounded-full border ${
+                localIsSpeaking
+                  ? 'border-emerald-300 animate-ping'
+                  : 'border-emerald-400/50 animate-pulse'
+              }`}
+            />
+          )}
+        </button>
       </div>
     </>
   );
