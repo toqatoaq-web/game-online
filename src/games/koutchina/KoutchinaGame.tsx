@@ -10,6 +10,8 @@ import {
 } from 'lucide-react';
 import { GameLaunchConfig, KoutchinaMode, RoomData } from '../../types/game';
 import { GameShell } from '../../components/GameShell';
+import { TableCustomizerPopover } from '../../components/TableCustomizerPopover';
+import { useCosmeticsPreferences, WOVEN_BAIZE_GRAIN_CSS } from '../../services/cosmeticsService';
 import { soundEngine } from '../../utils/soundEngine';
 import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
@@ -73,6 +75,8 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
   const [showDeckModal, setShowDeckModal] = useState(false);
   const [deckMsg, setDeckMsg] = useState<string | null>(null);
   const [showModeModal, setShowModeModal] = useState(false);
+  const [showTableCustomizer, setShowTableCustomizer] = useState(false);
+  const { tableFelt } = useCosmeticsPreferences();
 
   useEffect(() => subscribePlayerProfile(setProfile), []);
   const [passShieldOpen, setPassShieldOpen] = useState(false);
@@ -303,9 +307,20 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
         type="button"
         onClick={() => {
           soundEngine.uiClick();
+          setShowTableCustomizer(true);
+        }}
+        className="min-h-[40px] px-2 sm:px-2.5 rounded-xl text-xs font-bold text-amber-100 bg-slate-900/75 border border-amber-400/35 hover:bg-amber-500/15 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+      >
+        <Palette className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+        <span>لون الطاولة</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          soundEngine.uiClick();
           setShowDeckModal(true);
         }}
-        className="min-h-[44px] px-2 sm:px-2.5 rounded-xl text-xs font-bold text-amber-200 bg-amber-500/15 border border-amber-400/35 hover:bg-amber-500/25 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+        className="min-h-[40px] px-2 sm:px-2.5 rounded-xl text-xs font-bold text-amber-200 bg-amber-500/15 border border-amber-400/35 hover:bg-amber-500/25 flex items-center gap-1 cursor-pointer whitespace-nowrap"
       >
         <Palette className="w-3.5 h-3.5 shrink-0" />
         <span className="hidden sm:inline">شكل الكوتشينة</span>
@@ -347,13 +362,20 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
       title={`كوتشينة · ${modeMeta.titleAr}`}
       config={config}
       statusBanner={state.lastAction}
+      victoryActive={state.phase === 'gameover'}
       onExit={onExit}
       onRestart={() => handleRestart(state.mode)}
       headerRightExtra={headerExtra}
     >
       <div
         className="flex-1 min-h-0 flex flex-col p-2 sm:p-3 gap-2 overflow-hidden relative"
-        style={{ background: activeTheme.feltGradient }}
+        style={{
+          backgroundImage: `${WOVEN_BAIZE_GRAIN_CSS}, ${tableFelt.tableCss}`,
+          boxShadow:
+            tableFelt.id === 'obsidian'
+              ? 'inset 0 0 0 2px rgba(212, 175, 55, 0.55), inset 0 0 36px rgba(0,0,0,0.65)'
+              : 'inset 0 0 36px rgba(0,0,0,0.45)',
+        }}
       >
         {/* Top Score & Turn Strip */}
         <div className="shrink-0 glass-panel rounded-xl px-2.5 sm:px-4 py-1.5 flex items-center justify-between gap-2 text-xs">
@@ -1083,6 +1105,13 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
             </div>
           </div>
         )}
+        <TableCustomizerPopover
+          isOpen={showTableCustomizer}
+          onClose={() => setShowTableCustomizer(false)}
+          showTableFelt
+          showVictoryFx
+          titleAr="لون الطاولة وتأثير الفوز"
+        />
       </div>
     </GameShell>
   );

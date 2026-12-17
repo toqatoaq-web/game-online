@@ -88,12 +88,12 @@ export const DailyRewardModal: React.FC<Props> = ({ isOpen, profile, onClose }) 
           <span className="text-slate-300">رصيدك الحالي</span>
           <span className="font-mono-tabular text-base font-bold text-amber-300 flex items-center gap-1.5">
             <Coins className="w-4 h-4" />
-            <span>{profile.coins} 🪙</span>
+            <span>{profile.coins.toLocaleString()} 🪙</span>
           </span>
         </div>
 
         {/* 4-Day Escalating Daily Streak Grid */}
-        <div className="grid grid-cols-4 gap-2">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           {DAILY_REWARD_SCHEDULE.map((amount, idx) => {
             const dayNum = idx + 1;
             const activeDay = status.canClaim
@@ -115,8 +115,8 @@ export const DailyRewardModal: React.FC<Props> = ({ isOpen, profile, onClose }) 
                 }`}
               >
                 <span className="text-[10px] font-bold">يوم {dayNum}{dayNum === 4 ? '+' : ''}</span>
-                <span className="text-sm font-mono-tabular font-extrabold text-amber-300">
-                  +{amount}
+                <span className="text-xs font-mono-tabular font-extrabold text-amber-300 whitespace-nowrap">
+                  +{amount.toLocaleString()}
                 </span>
                 <span className="text-[10px]">🪙</span>
               </div>
@@ -128,7 +128,7 @@ export const DailyRewardModal: React.FC<Props> = ({ isOpen, profile, onClose }) 
           <div className="rounded-xl bg-emerald-500/20 border border-emerald-400/50 p-3 text-center space-y-1">
             <div className="text-sm font-bold text-emerald-200 flex items-center justify-center gap-1.5">
               <Sparkles className="w-4 h-4" />
-              <span>تم استلام +{claimedInfo.coins} عملة بنجاح!</span>
+              <span>تم استلام +{claimedInfo.coins.toLocaleString()} عملة بنجاح!</span>
             </div>
             <div className="text-xs text-slate-300">
               سلسلة الدخول اليومية: {claimedInfo.streak} يوم
@@ -141,7 +141,7 @@ export const DailyRewardModal: React.FC<Props> = ({ isOpen, profile, onClose }) 
             className="w-full min-h-[48px] rounded-xl gold-button text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
           >
             <Gift className="w-4 h-4" />
-            <span>استلم +{status.rewardCoins} عملة الآن</span>
+            <span>استلم +{status.rewardCoins.toLocaleString()} عملة الآن</span>
           </button>
         ) : (
           <div className="w-full min-h-[44px] rounded-xl bg-slate-900/80 border border-slate-800 text-xs font-semibold text-emerald-300 flex items-center justify-center gap-1.5">

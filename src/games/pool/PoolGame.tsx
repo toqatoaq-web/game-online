@@ -7,7 +7,12 @@ import {
 } from 'lucide-react';
 import { GameLaunchConfig, RoomData } from '../../types/game';
 import { GameShell, useGameShellLandscape } from '../../components/GameShell';
+import { TableCustomizerPopover } from '../../components/TableCustomizerPopover';
 import { useElementSize } from '../../hooks/useElementSize';
+import {
+  TableFeltSpec,
+  useCosmeticsPreferences,
+} from '../../services/cosmeticsService';
 import { soundEngine } from '../../utils/soundEngine';
 import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
@@ -47,7 +52,6 @@ import {
 import { computeAIShot, evaluateShot, getBallGroup } from './rules';
 import {
   CueStickSpec,
-  FeltTheme,
   PocketDropAnim,
   PoolBall,
   PoolCareerStats,
@@ -55,6 +59,23 @@ import {
   ShotRecord,
   SpinOffset,
 } from './types';
+
+let cachedBaizePattern: CanvasPattern | null = null;
+function getBaizePattern(ctx: CanvasRenderingContext2D): CanvasPattern | null {
+  if (cachedBaizePattern) return cachedBaizePattern;
+  if (typeof document === 'undefined') return null;
+  const tile = document.createElement('canvas');
+  tile.width = 6;
+  tile.height = 6;
+  const tctx = tile.getContext('2d');
+  if (!tctx) return null;
+  tctx.fillStyle = 'rgba(255,255,255,0.032)';
+  tctx.fillRect(1, 1, 1, 1);
+  tctx.fillStyle = 'rgba(0,0,0,0.07)';
+  tctx.fillRect(4, 4, 1, 1);
+  cachedBaizePattern = ctx.createPattern(tile, 'repeat');
+  return cachedBaizePattern;
+}
 
 interface Props {
   config: GameLaunchConfig;
@@ -365,7 +386,8 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
   const [match, setMatch] = useState<PoolMatchState>(() =>
     createInitialMatchState(config.playerNames)
   );
-  const [feltTheme, setFeltTheme] = useState<FeltTheme>('emerald');
+  const { tableFelt } = useCosmeticsPreferences();
+  const [showTableCustomizer, setShowTableCustomizer] = useState(false);
   const [showArmory, setShowArmory] = useState(false);
 
   useEffect(() => subscribePlayerProfile(setProfile), []);
@@ -394,7 +416,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
   const matchRef = useRef<PoolMatchState>(match);
   const careerStatsRef = useRef<PoolCareerStats>(careerStats);
   const selectedCueRef = useRef<CueStickSpec>(selectedCue);
-  const feltThemeRef = useRef<FeltTheme>(feltTheme);
+  const tableFeltRef = useRef<TableFeltSpec>(tableFelt);
   const isPortraitFallbackRef = useRef<boolean>(isPortraitFallback);
   const isHumanTurnRef = useRef<boolean>(false);
 
@@ -435,7 +457,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
   matchRef.current = match;
   careerStatsRef.current = careerStats;
   selectedCueRef.current = selectedCue;
-  feltThemeRef.current = feltTheme;
+  tableFeltRef.current = tableFelt;
   isPortraitFallbackRef.current = isPortraitFallback;
   isHumanTurnRef.current = isHumanTurn;
 
@@ -927,6 +949,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
             ctx.save();
             ctx.translate(RAIL_PAD, RAIL_PAD);
 
+            const activeFelt = tableFeltRef.current;
             const feltGrad = ctx.createRadialGradient(
               TABLE_W / 2,
               TABLE_H / 2,
@@ -935,26 +958,28 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
               TABLE_H / 2,
               TABLE_W * 0.62
             );
-            if (feltThemeRef.current === 'emerald') {
-              feltGrad.addColorStop(0, '#188250');
-              feltGrad.addColorStop(0.68, '#0F5936');
-              feltGrad.addColorStop(1, '#083620');
-            } else {
-              feltGrad.addColorStop(0, '#2266B5');
-              feltGrad.addColorStop(0.68, '#13427C');
-              feltGrad.addColorStop(1, '#092447');
-            }
+            feltGrad.addColorStop(0, activeFelt.centerHex);
+            feltGrad.addColorStop(0.68, activeFelt.midHex);
+            feltGrad.addColorStop(1, activeFelt.edgeHex);
             ctx.fillStyle = feltGrad;
             ctx.beginPath();
             ctx.roundRect(0, 0, TABLE_W, TABLE_H, 10);
             ctx.fill();
 
+            const baizePattern = getBaizePattern(ctx);
+            if (baizePattern) {
+              ctx.fillStyle = baizePattern;
+              ctx.beginPath();
+              ctx.roundRect(0, 0, TABLE_W, TABLE_H, 10);
+              ctx.fill();
+            }
+
             ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
             ctx.lineWidth = 10;
             ctx.strokeRect(0, 0, TABLE_W, TABLE_H);
 
-            ctx.strokeStyle = feltThemeRef.current === 'emerald' ? '#1E9B60' : '#2E7DD1';
-            ctx.lineWidth = 2.2;
+            ctx.strokeStyle = activeFelt.innerBorderHex;
+            ctx.lineWidth = activeFelt.id === 'obsidian' ? 2.6 : 2.2;
             ctx.strokeRect(3, 3, TABLE_W - 6, TABLE_H - 6);
 
             ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
@@ -1432,6 +1457,13 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
           </div>
         </div>
       )}
+      <TableCustomizerPopover
+        isOpen={showTableCustomizer}
+        onClose={() => setShowTableCustomizer(false)}
+        showTableFelt
+        showVictoryFx
+        titleAr="لون الطاولة وتأثير الفوز"
+      />
     </div>
   );
 
@@ -1440,6 +1472,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
       title="8-Ball Pool"
       config={config}
       statusBanner={match.lastMessage}
+      victoryActive={match.winner !== null}
       onExit={onExit}
       onRestart={handleRestart}
       headerRightExtra={
@@ -1448,13 +1481,13 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
             type="button"
             onClick={() => {
               soundEngine.uiClick();
-              setFeltTheme((t) => (t === 'emerald' ? 'tournamentBlue' : 'emerald'));
+              setShowTableCustomizer(true);
             }}
-            aria-label="Toggle Felt Color"
-            className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium text-slate-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
+            aria-label="لون الطاولة"
+            className="min-h-[40px] px-2.5 rounded-xl text-xs font-bold text-amber-100 bg-slate-900/75 border border-amber-400/35 hover:bg-amber-500/15 flex items-center gap-1 cursor-pointer whitespace-nowrap"
           >
-            <Palette className="w-4 h-4 text-emerald-300" />
-            <span className="hidden sm:inline">Felt</span>
+            <Palette className="w-4 h-4 text-emerald-300 shrink-0" />
+            <span>لون الطاولة</span>
           </button>
           <button
             type="button"
@@ -1462,7 +1495,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
               soundEngine.uiClick();
               setShowArmory(true);
             }}
-            className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
+            className="min-h-[40px] px-2.5 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
           >
             <Sparkles className="w-4 h-4" />
             <span className="hidden sm:inline">Cues</span>

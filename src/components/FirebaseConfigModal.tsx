@@ -3,6 +3,7 @@ import { Check, Settings, Trash2, X } from 'lucide-react';
 import {
   FirebaseUserConfig,
   getSavedFirebaseConfig,
+  normalizeFirebaseDatabaseUrl,
   parseFirebaseConfigInput,
   saveFirebaseConfig,
 } from '../services/roomService';
@@ -56,13 +57,14 @@ export const FirebaseConfigModal: React.FC<Props> = ({ isOpen, onClose, onSaved 
         return;
       }
     } else {
-      if (!apiKey.trim() || !databaseURL.trim()) {
+      const normalizedUrl = normalizeFirebaseDatabaseUrl(databaseURL);
+      if (!apiKey.trim() || !normalizedUrl) {
         setError('API Key and Database URL are required.');
         return;
       }
       cfg = {
         apiKey: apiKey.trim(),
-        databaseURL: databaseURL.trim(),
+        databaseURL: normalizedUrl,
         ...(projectId.trim() ? { projectId: projectId.trim() } : {}),
         ...(authDomain.trim() ? { authDomain: authDomain.trim() } : {}),
         ...(appId.trim() ? { appId: appId.trim() } : {}),

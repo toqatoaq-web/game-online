@@ -8,7 +8,12 @@ import {
   saveEquippedCueId,
   savePoolCareerStats,
 } from '../games/pool/cueArmory';
-import { getFirebaseDb, getPersistentPlayerId, isFirebaseConnected } from './roomService';
+import {
+  getFirebaseDb,
+  getPersistentPlayerId,
+  isFirebaseConnected,
+  resetPersistentPlayerId,
+} from './roomService';
 
 export const XP_PER_LEVEL = 250;
 export const XP_WIN_REWARD = 100;
@@ -16,7 +21,7 @@ export const XP_MATCH_REWARD = 35;
 export const COINS_STARTING_BALANCE = 500;
 export const COINS_WIN_REWARD = 75;
 export const COINS_MATCH_REWARD = 20;
-export const DAILY_REWARD_SCHEDULE = [150, 250, 400, 600] as const;
+export const DAILY_REWARD_SCHEDULE = [100000, 200000, 500000, 1000000] as const;
 
 export const PLAYER_AVATARS = ['👑', '🦁', '🦅', '💎', '♟️', '🎱', '🎲', '🌙'] as const;
 
@@ -741,6 +746,61 @@ export async function updatePlayerIdentity(
   };
   await pushPlayerProfileToCloud(next);
   return next;
+}
+
+export async function createNewPlayerCharacter(
+  nickname: string,
+  avatar: string
+): Promise<PlayerProfile> {
+  const newPlayerId = resetPersistentPlayerId();
+  savePoolCareerStats({ ballsPocketed: 0, wins: 0 });
+  saveEquippedCueId(CUE_ARMORY[0].id);
+  const cleanName = nickname.trim().slice(0, 18) || 'Player 1';
+  const cleanAvatar = avatar.trim() || '👑';
+  const unlockedCues = collectCurrentUnlockedCues(0, 0);
+  const unlockedBoards = [...DEFAULT_UNLOCKED_BOARDS];
+  const unlockedItems = Array.from(
+    new Set([
+      ...DEFAULT_FREE_ITEMS,
+      ...unlockedCues.map((id) => `cue:${id}`),
+      ...unlockedBoards,
+    ])
+  );
+  const gw = EMPTY_GAME_WINS();
+
+  const fresh: PlayerProfile = {
+    playerId: newPlayerId,
+    nickname: cleanName,
+    avatar: cleanAvatar,
+    xp: 0,
+    level: 1,
+    coins: COINS_STARTING_BALANCE,
+    winStreak: 0,
+    bestWinStreak: 0,
+    dailyStreak: 0,
+    lastDailyClaim: '',
+    totalWins: 0,
+    totalMatches: 0,
+    gameWins: gw,
+    poolBallsPocketed: 0,
+    poolWins: 0,
+    unlockedCues,
+    unlockedBoards,
+    unlockedItems,
+    equippedCueId: CUE_ARMORY[0].id,
+    selectedTawla31Board: 'roseMarble',
+    selectedLudoBoard: 'pharaoh',
+    unlockedTitles: [],
+    equippedTitleId: '',
+    dailyQuestsDate: getLocalDateKey(),
+    dailyQuests: generateDailyQuestsForDate(),
+    claimedTournamentCodes: [],
+    updatedAt: Date.now(),
+  };
+
+  safeWriteLocalStorage(RECENT_OPPONENTS_KEY, JSON.stringify([]));
+  await pushPlayerProfileToCloud(fresh);
+  return fresh;
 }
 
 export async function syncProfileUnlocks(): Promise<PlayerProfile> {

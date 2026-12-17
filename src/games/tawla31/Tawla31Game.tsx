@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { GameLaunchConfig, RoomData } from '../../types/game';
 import { GameShell } from '../../components/GameShell';
+import { TableCustomizerPopover } from '../../components/TableCustomizerPopover';
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
 import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
@@ -78,6 +79,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
     loadCustomTawlaBoards()
   );
   const [showWoodModal, setShowWoodModal] = useState(false);
+  const [showDiceCustomizer, setShowDiceCustomizer] = useState(false);
   const [boardRotation, setBoardRotation] = useState<0 | 90 | 180 | 270>(0);
   const [zoomScale, setZoomScale] = useState<1 | 1.35 | 1.7>(1);
   const [themeMsg, setThemeMsg] = useState<string | null>(null);
@@ -557,6 +559,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       config={config}
       landscapeRecommended
       statusBanner={state.lastMessage}
+      victoryActive={state.roundWinner !== null || state.matchWinner !== null}
       onExit={onExit}
       onRestart={handleRestartMatch}
       headerRightExtra={
@@ -569,7 +572,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
             }}
             aria-label="تدوير اللوحة"
             title="تدوير اللوحة"
-            className="min-h-[44px] px-2 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
+            className="min-h-[40px] px-2 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
           >
             <RotateCw className="w-4 h-4 text-amber-300" />
             <span className="hidden sm:inline">تدوير</span>
@@ -585,7 +588,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
             }}
             aria-label="تقريب اللوحة"
             title="تقريب اللوحة"
-            className={`min-h-[44px] px-2 rounded-xl text-xs font-medium flex items-center gap-1 cursor-pointer ${
+            className={`min-h-[40px] px-2 rounded-xl text-xs font-medium flex items-center gap-1 cursor-pointer ${
               zoomScale > 1 ? 'bg-amber-500/20 text-amber-200 border border-amber-400/40' : 'text-amber-200 hover:bg-white/5'
             }`}
           >
@@ -599,10 +602,22 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
             type="button"
             onClick={() => {
               soundEngine.uiClick();
+              setShowDiceCustomizer(true);
+            }}
+            aria-label="شكل الزهر"
+            className="min-h-[40px] px-2.5 rounded-xl text-xs font-bold text-amber-100 bg-slate-900/75 border border-amber-400/35 hover:bg-amber-500/15 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+          >
+            <Dices className="w-4 h-4 text-amber-300 shrink-0" />
+            <span>شكل الزهر</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.uiClick();
               setShowWoodModal(true);
             }}
             aria-label="Wood & Board Surface Themes"
-            className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1.5 cursor-pointer"
+            className="min-h-[40px] px-2.5 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1.5 cursor-pointer"
           >
             <Palette className="w-4 h-4 text-amber-300" />
             <span className="hidden sm:inline">Wood</span>
@@ -963,6 +978,13 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
           </div>
         </div>
       )}
+      <TableCustomizerPopover
+        isOpen={showDiceCustomizer}
+        onClose={() => setShowDiceCustomizer(false)}
+        showDiceSkin
+        showVictoryFx
+        titleAr="شكل الزهر وتأثير الفوز"
+      />
     </GameShell>
   );
 };

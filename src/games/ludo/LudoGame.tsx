@@ -4,6 +4,8 @@ import {
   Dices,
   ImagePlus,
   Lock,
+  MessageCircle,
+  Mic,
   Palette,
   RotateCw,
   ShieldCheck,
@@ -16,7 +18,8 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { GameLaunchConfig, LudoVariant, RoomData } from '../../types/game';
-import { GameShell } from '../../components/GameShell';
+import { GameShell, useGameShellSocial } from '../../components/GameShell';
+import { TableCustomizerPopover } from '../../components/TableCustomizerPopover';
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
 import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
@@ -123,6 +126,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
   });
   const [customBoards, setCustomBoards] = useState<CustomLudoBoard[]>([]);
   const [showThemeModal, setShowThemeModal] = useState(false);
+  const [showDiceCustomizer, setShowDiceCustomizer] = useState(false);
   const [boardRotation, setBoardRotation] = useState<0 | 90 | 180 | 270>(0);
   const [zoomScale, setZoomScale] = useState<1 | 1.35 | 1.65>(1);
   const [themeMsg, setThemeMsg] = useState<string | null>(null);
@@ -518,11 +522,64 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
     (state.tokens[1]?.filter((p) => p === 56).length || 0) +
     (state.tokens[3]?.filter((p) => p === 56).length || 0);
 
+  const LudoTopChatStrip: React.FC = () => {
+    const { openSocialChat, hasUnreadSocial, micEnabled, latestSocialBanner } =
+      useGameShellSocial();
+
+    return (
+      <div className="w-full max-w-2xl h-9 shrink-0 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={openSocialChat}
+          aria-label="الشات"
+          className="relative h-9 min-h-[36px] px-3 rounded-xl bg-slate-900/90 border border-amber-400/45 hover:bg-amber-500/15 text-xs font-bold text-amber-200 flex items-center gap-1.5 shrink-0 cursor-pointer shadow-sm"
+        >
+          <MessageCircle className="w-4 h-4 shrink-0" />
+          <span>الشات</span>
+          {hasUnreadSocial && (
+            <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+          )}
+          {micEnabled && (
+            <Mic className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          )}
+        </button>
+
+        <div
+          dir="auto"
+          className="flex-1 min-w-0 h-9 rounded-xl bg-slate-950/75 border border-slate-800/90 px-2.5 flex items-center gap-2 overflow-hidden"
+        >
+          {latestSocialBanner ? (
+            <>
+              {latestSocialBanner.emoji && (
+                <span className="text-base leading-none shrink-0">
+                  {latestSocialBanner.emoji}
+                </span>
+              )}
+              <span className="text-[11px] font-bold text-amber-300 shrink-0 truncate max-w-[90px]">
+                {latestSocialBanner.senderName}:
+              </span>
+              <span className="text-xs font-semibold text-white truncate">
+                {latestSocialBanner.text ||
+                  latestSocialBanner.tauntLabel ||
+                  latestSocialBanner.emoji}
+              </span>
+            </>
+          ) : (
+            <span className="text-[11px] text-slate-400 truncate">
+              اضغط على الشات لإرسال رسالة أو صوت للاعبين...
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <GameShell
       title="Ludo Club"
       config={config}
       statusBanner={state.lastMessage}
+      victoryActive={Boolean(state.winnerText)}
       onExit={onExit}
       onRestart={() => handleRestart(variant)}
       headerRightExtra={
@@ -535,7 +592,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
             }}
             aria-label="تدوير اللوحة"
             title="تدوير اللوحة"
-            className="min-h-[44px] px-2 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
+            className="min-h-[40px] px-2 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
           >
             <RotateCw className="w-4 h-4 text-amber-300 shrink-0" />
             <span className="hidden sm:inline">تدوير</span>
@@ -552,7 +609,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
             }}
             aria-label="تقريب اللوحة"
             title="تقريب اللوحة"
-            className={`min-h-[44px] px-2 rounded-xl text-xs font-medium flex items-center gap-1 cursor-pointer ${
+            className={`min-h-[40px] px-2 rounded-xl text-xs font-medium flex items-center gap-1 cursor-pointer ${
               zoomScale > 1 ? 'bg-amber-500/20 text-amber-200 border border-amber-400/40' : 'text-amber-200 hover:bg-white/5'
             }`}
           >
@@ -563,6 +620,19 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
             )}
           </button>
 
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.uiClick();
+              setShowDiceCustomizer(true);
+            }}
+            aria-label="شكل الزهر"
+            className="min-h-[40px] px-2.5 rounded-xl border border-amber-400/35 bg-slate-900/75 text-xs font-bold text-amber-100 hover:bg-amber-500/15 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+          >
+            <Dices className="w-4 h-4 text-amber-300 shrink-0" />
+            <span>شكل الزهر</span>
+          </button>
+
           {/* "تغيير الأرض" Instant Board Theme Switcher Button */}
           <button
             type="button"
@@ -571,7 +641,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
               setShowThemeModal(true);
             }}
             aria-label="تغيير الأرض"
-            className="min-h-[44px] px-2.5 sm:px-3 rounded-xl border border-amber-400/35 bg-slate-900/75 backdrop-blur-md text-xs font-semibold text-amber-200 hover:bg-amber-500/15 flex items-center gap-1.5 cursor-pointer shadow-sm"
+            className="min-h-[40px] px-2.5 sm:px-3 rounded-xl border border-amber-400/35 bg-slate-900/75 backdrop-blur-md text-xs font-semibold text-amber-200 hover:bg-amber-500/15 flex items-center gap-1.5 cursor-pointer shadow-sm"
           >
             <Palette className="w-4 h-4 text-amber-300 shrink-0" />
             <span className="whitespace-nowrap">تغيير الأرض</span>
@@ -587,7 +657,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
                 handleRestart(nextVar);
               }}
               aria-label="Toggle 2v2 Team Mode"
-              className="min-h-[44px] px-2 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
+              className="min-h-[40px] px-2 rounded-xl text-xs font-medium text-amber-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
             >
               <Users className="w-4 h-4 text-amber-300" />
               <span>{variant === '2v2' ? '2v2' : variant === '2p' ? '2P' : '4P'}</span>
@@ -678,6 +748,9 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
             );
           })}
         </div>
+
+        {/* Dedicated Ludo Top Chat Bar + Incoming Message Display Directly Above Board Box */}
+        <LudoTopChatStrip />
 
         {/* Center Square 15x15 Ludo Board (ResizeObserver + Rotation + Zoom + Inside Center-Hub Dice) */}
         <div
@@ -1192,6 +1265,13 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
           </div>
         </div>
       )}
+      <TableCustomizerPopover
+        isOpen={showDiceCustomizer}
+        onClose={() => setShowDiceCustomizer(false)}
+        showDiceSkin
+        showVictoryFx
+        titleAr="شكل الزهر وتأثير الفوز"
+      />
     </GameShell>
   );
 };

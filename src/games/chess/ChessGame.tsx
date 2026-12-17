@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpDown, Box, Clock, Eye, RotateCw, Trophy } from 'lucide-react';
+import { ArrowUpDown, Box, Clock, Eye, RotateCw, Sparkles, Trophy } from 'lucide-react';
 import { GameLaunchConfig, RoomData } from '../../types/game';
 import { GameShell } from '../../components/GameShell';
+import { TableCustomizerPopover } from '../../components/TableCustomizerPopover';
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
 import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
@@ -60,6 +61,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
   );
   const [selectedSq, setSelectedSq] = useState<{ row: number; col: number } | null>(null);
   const [pendingPromo, setPendingPromo] = useState<ChessMove[] | null>(null);
+  const [showFxModal, setShowFxModal] = useState(false);
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -368,6 +370,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
       title="3D Chess Realm"
       config={config}
       statusBanner={state.inCheck ? 'Check!' : `${state.turn === 'w' ? whiteName : blackName}'s Turn`}
+      victoryActive={state.status === 'checkmate' || state.status === 'timeout'}
       onExit={onExit}
       onRestart={() => handleRestart(timeCtrl)}
       headerRightExtra={
@@ -376,10 +379,22 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
             type="button"
             onClick={() => {
               soundEngine.uiClick();
+              setShowFxModal(true);
+            }}
+            aria-label="تأثير الفوز"
+            className="min-h-[40px] px-2.5 rounded-xl text-xs font-bold text-amber-100 bg-slate-900/75 border border-amber-400/35 hover:bg-amber-500/15 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+            <span>تأثير الفوز</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.uiClick();
               setIs3D((v) => !v);
             }}
             aria-label="Toggle 3D Perspective Camera"
-            className={`min-h-[44px] px-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition ${
+            className={`min-h-[40px] px-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition ${
               is3D ? 'bg-amber-400/15 text-amber-200' : 'text-slate-200 hover:bg-white/5'
             }`}
           >
@@ -393,7 +408,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
               setFlipped((f) => !f);
             }}
             aria-label="Flip Chessboard Perspective"
-            className="min-h-[44px] px-2.5 rounded-xl text-xs font-medium text-slate-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
+            className="min-h-[40px] px-2.5 rounded-xl text-xs font-medium text-slate-200 hover:bg-white/5 flex items-center gap-1 cursor-pointer"
           >
             <ArrowUpDown className="w-4 h-4 text-amber-300" />
             <span className="hidden sm:inline">Flip</span>
@@ -623,6 +638,12 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
           </div>
         </div>
       )}
+      <TableCustomizerPopover
+        isOpen={showFxModal}
+        onClose={() => setShowFxModal(false)}
+        showVictoryFx
+        titleAr="تأثير الفوز"
+      />
     </GameShell>
   );
 };

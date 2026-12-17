@@ -29,11 +29,7 @@ export const VOICE_TAUNTS: Array<{
   { id: 'shock', emoji: '😱', labelAr: 'صدمة' },
 ];
 
-interface Props {
-  config: GameLaunchConfig;
-}
-
-interface FloatingBanner {
+export interface FloatingSocialBanner {
   id: string;
   senderName: string;
   type: 'chat' | 'emoji' | 'taunt';
@@ -42,8 +38,31 @@ interface FloatingBanner {
   tauntLabel?: string;
 }
 
-export const GameSocialDrawer: React.FC<Props> = ({ config }) => {
-  const [open, setOpen] = useState(false);
+interface Props {
+  config: GameLaunchConfig;
+  open?: boolean;
+  onOpenChange?: (nextOpen: boolean) => void;
+  onSocialMetaChange?: (meta: {
+    hasUnread: boolean;
+    micEnabled: boolean;
+    latestBanner: FloatingSocialBanner | null;
+  }) => void;
+}
+
+export const GameSocialDrawer: React.FC<Props> = ({
+  config,
+  open: controlledOpen,
+  onOpenChange,
+  onSocialMetaChange,
+}) => {
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = controlledOpen !== undefined ? controlledOpen : internalOpen;
+  const setOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(open) : next;
+    if (onOpenChange) onOpenChange(resolved);
+    else setInternalOpen(resolved);
+  };
+
   const [activeTab, setActiveTab] = useState<'chat' | 'taunts'>('chat');
   const [events, setEvents] = useState<RoomSocialEvent[]>([]);
   const [draft, setDraft] = useState('');
@@ -53,12 +72,8 @@ export const GameSocialDrawer: React.FC<Props> = ({ config }) => {
   const [localSpeaking, setLocalSpeaking] = useState(false);
   const [voicePeers, setVoicePeers] = useState<Record<string, VoicePeerState>>({});
   const [voiceError, setVoiceError] = useState('');
-  const [floatingEmoji, setFloatingEmoji] = useState<{
-    id: string;
-    emoji: string;
-    senderName: string;
-  } | null>(null);
-  const [floatingToast, setFloatingToast] = useState<FloatingBanner | null>(null);
+  const [centerBanner, setCenterBanner] = useState<FloatingSocialBanner | null>(null);
+  const [ludoStripBanner, setLudoStripBanner] = useState<FloatingSocialBanner | null>(null);
 
   const openRef = useRef(open);
   openRef.current = open;
@@ -72,6 +87,14 @@ export const GameSocialDrawer: React.FC<Props> = ({ config }) => {
     config.playerNames[config.localPlayerIndex ?? 0] ||
     config.playerNames[0] ||
     'Player';
+
+  useEffect(() => {
+    onSocialMetaChange?.({
+      hasUnread,
+      micEnabled,
+      latestBanner: ludoStripBanner,
+    });
+  }, [hasUnread, micEnabled, ludoStripBanner, onSocialMetaChange]);
 
   useEffect(() => {
     if (config.mode !== 'online' || !config.roomCode) return;
@@ -132,29 +155,39 @@ export const GameSocialDrawer: React.FC<Props> = ({ config }) => {
   };
 
   const triggerPopupForEvent = (ev: RoomSocialEvent, playAudio: boolean) => {
+    let banner: FloatingSocialBanner | null = null;
     if (ev.type === 'emoji' && ev.emoji) {
-      setFloatingEmoji({ id: ev.id, emoji: ev.emoji, senderName: ev.senderName });
       if (playAudio) soundEngine.uiClick();
+      banner = {
+        id: ev.id,
+        senderName: ev.senderName,
+        type: 'emoji',
+        emoji: ev.emoji,
+      };
     } else if (ev.type === 'taunt' && ev.tauntId) {
       const spec = VOICE_TAUNTS.find((t) => t.id === ev.tauntId);
       if (playAudio) {
         soundEngine.playVoiceTaunt(ev.tauntId);
       }
-      setFloatingToast({
+      banner = {
         id: ev.id,
         senderName: ev.senderName,
         type: 'taunt',
         emoji: spec?.emoji || '🔊',
         tauntLabel: spec?.labelAr || 'صوت',
-      });
+      };
     } else if (ev.type === 'chat' && ev.text) {
       if (playAudio) soundEngine.uiClick();
-      setFloatingToast({
+      banner = {
         id: ev.id,
         senderName: ev.senderName,
         type: 'chat',
         text: ev.text,
-      });
+      };
+    }
+    if (banner) {
+      setCenterBanner(banner);
+      setLudoStripBanner(banner);
     }
   };
 
@@ -179,17 +212,19 @@ export const GameSocialDrawer: React.FC<Props> = ({ config }) => {
     return () => unsub();
   }, [config.mode, config.roomCode, myPlayerId]);
 
+  // Show center-screen toast for exactly 2 seconds (2000ms) across all games
   useEffect(() => {
-    if (!floatingEmoji) return;
-    const t = window.setTimeout(() => setFloatingEmoji(null), 2600);
+    if (!centerBanner) return;
+    const t = window.setTimeout(() => setCenterBanner(null), 2000);
     return () => window.clearTimeout(t);
-  }, [floatingEmoji]);
+  }, [centerBanner]);
 
+  // Keep Ludo above-board chat strip visible for 6 seconds per message
   useEffect(() => {
-    if (!floatingToast) return;
-    const t = window.setTimeout(() => setFloatingToast(null), 3200);
+    if (!ludoStripBanner) return;
+    const t = window.setTimeout(() => setLudoStripBanner(null), 6000);
     return () => window.clearTimeout(t);
-  }, [floatingToast]);
+  }, [ludoStripBanner]);
 
   useEffect(() => {
     if (open) {
@@ -246,70 +281,79 @@ export const GameSocialDrawer: React.FC<Props> = ({ config }) => {
 
   return (
     <>
-      {/* Left-Edge Circular Trigger Button (44x44px, docked vertically) */}
-      <button
-        type="button"
-        onClick={() => {
-          soundEngine.uiClick();
-          setOpen((v) => !v);
-          setHasUnread(false);
-        }}
-        aria-label="Open Chat and Taunts"
-        className={`fixed left-2 top-1/2 -translate-y-1/2 z-[45] w-11 h-11 min-w-[44px] min-h-[44px] rounded-full glass-panel border shadow-[0_6px_24px_rgba(0,0,0,0.6)] flex items-center justify-center hover:bg-slate-800/90 active:scale-95 transition cursor-pointer ${
-          localSpeaking
-            ? 'border-emerald-400 text-emerald-300 ring-2 ring-emerald-400/60'
-            : 'border-amber-400/45 text-amber-200'
-        }`}
-      >
-        <MessageCircle className="w-5 h-5" />
-        {hasUnread && !open && (
-          <span className="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-slate-950 animate-pulse" />
-        )}
-        {micEnabled && (
-          <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 border border-slate-950 flex items-center justify-center">
-            <Mic className="w-2 h-2 text-slate-950" />
-          </span>
-        )}
-      </button>
-
-      {/* Floating Animated Emoji Popup */}
-      {floatingEmoji && (
-        <div className="pointer-events-none fixed left-14 top-1/2 -translate-y-1/2 z-[44] flex flex-col items-center animate-bounce">
-          <div className="text-5xl drop-shadow-[0_6px_16px_rgba(0,0,0,0.75)]">
-            {floatingEmoji.emoji}
-          </div>
-          <span className="mt-1 px-2 py-0.5 rounded-full bg-slate-950/85 border border-amber-400/35 text-[10px] font-bold text-amber-100 whitespace-nowrap shadow">
-            {floatingEmoji.senderName}
-          </span>
-        </div>
+      {/* Left-Edge Circular Trigger Button (hidden in Ludo, which renders its own trigger above the board) */}
+      {config.gameId !== 'ludo' && (
+        <button
+          type="button"
+          onClick={() => {
+            soundEngine.uiClick();
+            setOpen((v) => !v);
+            setHasUnread(false);
+          }}
+          aria-label="Open Chat and Taunts"
+          className={`fixed left-2 top-1/2 -translate-y-1/2 z-[45] w-11 h-11 min-w-[44px] min-h-[44px] rounded-full glass-panel border shadow-[0_6px_24px_rgba(0,0,0,0.6)] flex items-center justify-center hover:bg-slate-800/90 active:scale-95 transition cursor-pointer ${
+            localSpeaking
+              ? 'border-emerald-400 text-emerald-300 ring-2 ring-emerald-400/60'
+              : 'border-amber-400/45 text-amber-200'
+          }`}
+        >
+          <MessageCircle className="w-5 h-5" />
+          {hasUnread && !open && (
+            <span className="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-slate-950 animate-pulse" />
+          )}
+          {micEnabled && (
+            <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 border border-slate-950 flex items-center justify-center">
+              <Mic className="w-2 h-2 text-slate-950" />
+            </span>
+          )}
+        </button>
       )}
 
-      {/* Floating Chat / Voice Taunt Toast Bubble */}
-      {floatingToast && (
+      {/* Center-Screen Floating Message / Taunt / Emoji Toast (Visible for 2 seconds across all games) */}
+      {centerBanner && (
         <div
           dir="auto"
-          className="pointer-events-none fixed top-14 left-3 z-[44] max-w-[230px] glass-panel border border-amber-400/40 rounded-2xl px-3 py-2 text-xs shadow-xl flex items-center gap-2"
+          className="pointer-events-none fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-[68] max-w-[min(320px,88%)] rounded-2xl border border-amber-400/65 bg-slate-950/92 backdrop-blur-md px-4 py-2.5 shadow-[0_12px_36px_rgba(0,0,0,0.78)] flex items-center gap-2.5"
         >
-          {floatingToast.emoji && (
-            <span className="text-base shrink-0">{floatingToast.emoji}</span>
+          {centerBanner.type === 'emoji' ? (
+            <>
+              <span className="text-4xl leading-none shrink-0 drop-shadow">
+                {centerBanner.emoji}
+              </span>
+              <span className="text-xs font-bold text-amber-200 truncate">
+                {centerBanner.senderName}
+              </span>
+            </>
+          ) : (
+            <>
+              {centerBanner.emoji && (
+                <span className="text-xl shrink-0">{centerBanner.emoji}</span>
+              )}
+              <div className="min-w-0">
+                <div className="text-[11px] font-bold text-amber-300 truncate">
+                  {centerBanner.senderName}
+                </div>
+                <div className="text-xs sm:text-sm text-white font-semibold break-words leading-snug">
+                  {centerBanner.text || centerBanner.tauntLabel}
+                </div>
+              </div>
+            </>
           )}
-          <div className="min-w-0">
-            <div className="text-[10px] font-bold text-amber-300 truncate">
-              {floatingToast.senderName}
-            </div>
-            <div className="text-slate-100 font-medium break-words leading-snug">
-              {floatingToast.text || floatingToast.tauntLabel}
-            </div>
-          </div>
         </div>
       )}
 
-      {/* Slide-out Left Floating Drawer */}
+      {/* Responsive Centered Chat Popup — Click Anywhere Outside to Dismiss, Zero Cut-Off in Portrait or Landscape */}
       {open && (
-        <div className="fixed inset-y-0 left-0 z-50 flex items-center p-2 sm:p-3 pointer-events-none">
-          <div className="pointer-events-auto w-[285px] sm:w-[320px] max-h-[82%] glass-panel border border-amber-400/35 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
-            {/* Drawer Header */}
-            <div className="shrink-0 px-3 py-2 border-b border-amber-400/15 bg-slate-950/85 flex items-center justify-between gap-2">
+        <div
+          onClick={() => setOpen(false)}
+          className="fixed inset-0 z-[65] bg-black/55 backdrop-blur-[1px] flex items-center justify-center p-2 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-[min(360px,100%)] max-h-[calc(100%-8px)] glass-panel border border-amber-400/45 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+          >
+            {/* Dialog Header */}
+            <div className="shrink-0 px-3 py-1.5 sm:py-2 border-b border-amber-400/15 bg-slate-950/90 flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
@@ -345,8 +389,8 @@ export const GameSocialDrawer: React.FC<Props> = ({ config }) => {
               <button
                 type="button"
                 onClick={() => setOpen(false)}
-                aria-label="Close Social Drawer"
-                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/5 cursor-pointer"
+                aria-label="إغلاق الشات"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/10 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -354,21 +398,21 @@ export const GameSocialDrawer: React.FC<Props> = ({ config }) => {
 
             {/* Compact P2P WebRTC Live Voice Chat Bar (Online Matches) */}
             {config.mode === 'online' && config.roomCode && (
-              <div className="shrink-0 px-2.5 py-2 border-b border-slate-800 bg-slate-900/85 space-y-1.5">
+              <div className="shrink-0 px-2.5 py-1.5 border-b border-slate-800 bg-slate-900/85 space-y-1">
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => void handleToggleMic()}
-                    className={`flex-1 min-h-[44px] px-2.5 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                    className={`flex-1 min-h-[40px] px-2.5 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 cursor-pointer transition ${
                       micEnabled
                         ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
                         : 'bg-slate-800/90 border-slate-700 text-slate-200 hover:border-amber-400/45'
                     }`}
                   >
                     {micEnabled ? (
-                      <Mic className="w-4 h-4 text-emerald-300 shrink-0" />
+                      <Mic className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
                     ) : (
-                      <MicOff className="w-4 h-4 text-slate-400 shrink-0" />
+                      <MicOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     )}
                     <span>{micEnabled ? 'المايك يعمل' : 'تشغيل المايك'}</span>
                   </button>
@@ -379,7 +423,7 @@ export const GameSocialDrawer: React.FC<Props> = ({ config }) => {
                     onPointerUp={handlePttEnd}
                     onPointerCancel={handlePttEnd}
                     onPointerLeave={handlePttEnd}
-                    className={`min-h-[44px] px-3 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 cursor-pointer select-none touch-none transition ${
+                    className={`min-h-[40px] px-3 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 cursor-pointer select-none touch-none transition ${
                       pttActive
                         ? 'bg-amber-500/30 border-amber-300 text-amber-100 scale-[0.98]'
                         : 'bg-slate-800/90 border-slate-700 text-amber-200 hover:border-amber-400/50'
@@ -407,10 +451,10 @@ export const GameSocialDrawer: React.FC<Props> = ({ config }) => {
 
             {activeTab === 'chat' ? (
               <>
-                {/* Scrollable Message Log */}
-                <div className="flex-1 min-h-[160px] max-h-[260px] overflow-y-auto custom-scroll p-2.5 space-y-2 bg-slate-950/55">
+                {/* Scrollable Message Log (flex-1 min-h-0 guarantees never clipped even on landscape) */}
+                <div className="flex-1 min-h-0 overflow-y-auto custom-scroll p-2.5 space-y-2 bg-slate-950/60">
                   {events.length === 0 ? (
-                    <div className="text-center text-xs text-slate-400 py-8">
+                    <div className="text-center text-xs text-slate-400 py-6">
                       ابعت رسالة أو إيموجي أو صوت للاعبين!
                     </div>
                   ) : (
@@ -455,14 +499,14 @@ export const GameSocialDrawer: React.FC<Props> = ({ config }) => {
                 </div>
 
                 {/* Quick 5 Voice Taunts Strip */}
-                <div className="shrink-0 px-2 py-1.5 border-t border-slate-800 bg-slate-900/70 flex items-center justify-between gap-1 overflow-x-auto custom-scroll">
+                <div className="shrink-0 px-2 py-1 border-t border-slate-800 bg-slate-900/75 flex items-center justify-between gap-1 overflow-x-auto custom-scroll">
                   {VOICE_TAUNTS.map((t) => (
                     <button
                       key={t.id}
                       type="button"
                       onClick={() => dispatchEvent({ type: 'taunt', tauntId: t.id })}
                       title={t.labelAr}
-                      className="min-h-[38px] px-2 rounded-lg bg-slate-800/90 hover:bg-amber-500/20 border border-slate-700 hover:border-amber-400/45 text-xs flex items-center gap-1 shrink-0 cursor-pointer"
+                      className="min-h-[36px] px-2 rounded-lg bg-slate-800/90 hover:bg-amber-500/20 border border-slate-700 hover:border-amber-400/45 text-xs flex items-center gap-1 shrink-0 cursor-pointer"
                     >
                       <span>{t.emoji}</span>
                       <Volume2 className="w-3 h-3 text-amber-300" />
@@ -494,7 +538,7 @@ export const GameSocialDrawer: React.FC<Props> = ({ config }) => {
                 </form>
               </>
             ) : (
-              <div className="p-2.5 space-y-3 overflow-y-auto custom-scroll bg-slate-950/65 max-h-[360px]">
+              <div className="flex-1 min-h-0 p-2.5 space-y-3 overflow-y-auto custom-scroll bg-slate-950/65">
                 {/* 20 WhatsApp-Style Emojis Grid */}
                 <div>
                   <div className="text-[11px] font-bold text-amber-200 mb-1.5">

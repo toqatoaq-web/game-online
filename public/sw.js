@@ -1,4 +1,4 @@
-const CACHE_NAME = 'amir-games-v3';
+const CACHE_NAME = 'amir-games-v5';
 const PRECACHE_BUNDLES = /*__PRECACHE_BUNDLES__*/[];
 const CORE_ASSETS = [
   '/',
@@ -43,40 +43,39 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  // Bypass non-HTTP schemes and live Firebase Realtime Database / Google APIs
+  // Bypass non-HTTP schemes, Vite dev modules, and live Firebase Realtime Database / Google APIs
   if (
     !url.protocol.startsWith('http') ||
     url.hostname.includes('firebaseio.com') ||
     url.hostname.includes('firebasedatabase.app') ||
-    url.hostname.includes('googleapis.com')
+    url.hostname.includes('googleapis.com') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/@vite') ||
+    url.pathname.startsWith('/@react-refresh') ||
+    url.pathname.startsWith('/node_modules/')
   ) {
     return;
   }
 
-  // SPA navigation requests: Cache-First with network fallback to preserve Vercel bandwidth,
-  // or fallback to cached /index.html offline
+  // SPA navigation requests: Network-First so new deployments arrive immediately,
+  // falling back to cached /index.html when offline
   if (request.mode === 'navigate') {
     event.respondWith(
-      caches.match('/index.html').then((cachedHtml) => {
-        if (cachedHtml) {
-          return cachedHtml;
-        }
-        return fetch(request)
-          .then((response) => {
-            if (response && response.ok) {
-              const clone = response.clone();
-              caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', clone));
-            }
-            return response;
-          })
-          .catch(() => caches.match('/index.html'));
-      })
+      fetch(request)
+        .then((response) => {
+          if (response && response.ok) {
+            const clone = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', clone));
+          }
+          return response;
+        })
+        .catch(() => caches.match('/index.html'))
     );
     return;
   }
 
-  // Strict Cache-First for all static JS, CSS, image, icon, and font assets
-  // so repeat sessions never re-download immutable bundles from Vercel
+  // Strict Cache-First for all static hashed JS/CSS bundles, images, icons, and fonts
+  // so repeat sessions never re-download immutable assets from Vercel
   event.respondWith(
     caches.match(request).then((cached) => {
       if (cached) return cached;
@@ -92,7 +91,7 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => cached);
+        .catch(() => cached || Response.error());
     })
   );
 });

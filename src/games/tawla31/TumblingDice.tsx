@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { DiceSkinId, useCosmeticsPreferences } from '../../services/cosmeticsService';
 
 interface Props {
   dice: number[];
@@ -7,6 +8,7 @@ interface Props {
   size?: 'sm' | 'md';
   selectedDieIndex?: number | null;
   onSelectDie?: (dieIndex: number) => void;
+  skinOverride?: DiceSkinId;
 }
 
 const PIP_POSITIONS: Record<number, [number, number][]> = {
@@ -53,13 +55,56 @@ const FACE_ORIENTATIONS: Record<number, { rx: number; ry: number }> = {
   6: { rx: 180, ry: 0 },
 };
 
-const DiceFace: React.FC<{ val: number; transform: string; sizePx: number }> = ({
-  val,
-  transform,
-  sizePx,
-}) => {
+function getDiceFaceVisuals(skin: DiceSkinId, val: number) {
+  const isAccentFace = val === 1 || val === 6;
+  if (skin === 'gold') {
+    return {
+      faceBg: 'linear-gradient(135deg, #fce38a 0%, #d4af37 55%, #997a15 100%)',
+      faceBorder: '1px solid #78590c',
+      faceShadow:
+        'inset 0 1.5px 2px rgba(255,250,210,0.9), inset 0 -2.5px 4px rgba(85,55,5,0.65)',
+      pipBg: isAccentFace
+        ? 'radial-gradient(circle at 35% 35%, #ef4444 0%, #7f1d1d 100%)'
+        : 'radial-gradient(circle at 35% 35%, #27272a 0%, #09090b 100%)',
+      pipShadow:
+        'inset 0 1.5px 2px rgba(0,0,0,0.9), 0 0.75px 0 rgba(255,235,160,0.65)',
+    };
+  }
+  if (skin === 'crystal') {
+    return {
+      faceBg:
+        'linear-gradient(135deg, rgba(56,189,248,0.45) 0%, rgba(14,165,233,0.35) 55%, rgba(3,105,161,0.52) 100%)',
+      faceBorder: '1px solid rgba(125,211,252,0.85)',
+      faceShadow:
+        'inset 0 1.5px 3px rgba(224,242,254,0.85), inset 0 -2px 5px rgba(8,47,73,0.55), 0 0 8px rgba(56,189,248,0.35)',
+      pipBg: isAccentFace
+        ? 'radial-gradient(circle at 35% 35%, #ffffff 0%, #fde68a 75%, #f59e0b 100%)'
+        : 'radial-gradient(circle at 35% 35%, #ffffff 0%, #bae6fd 85%, #38bdf8 100%)',
+      pipShadow: '0 0 5px rgba(254,249,195,0.9), inset 0 -1px 1px rgba(14,116,144,0.4)',
+    };
+  }
+  // Classic Ivory
+  return {
+    faceBg: 'linear-gradient(145deg, #fbf9f2 0%, #f8f5ec 60%, #e5decb 100%)',
+    faceBorder: '1px solid rgba(180, 150, 95, 0.65)',
+    faceShadow:
+      'inset 0 1px 2px rgba(255,255,255,0.95), inset 0 -2px 4px rgba(100,75,35,0.22)',
+    pipBg: isAccentFace
+      ? 'radial-gradient(circle at 35% 35%, #DC2626 0%, #7F1D1D 100%)'
+      : 'radial-gradient(circle at 35% 35%, #292524 0%, #0C0A09 100%)',
+    pipShadow: 'inset 0 1px 1.5px rgba(0,0,0,0.85), 0 0.5px 0 rgba(255,255,255,0.75)',
+  };
+}
+
+const DiceFace: React.FC<{
+  val: number;
+  transform: string;
+  sizePx: number;
+  skin: DiceSkinId;
+}> = ({ val, transform, sizePx, skin }) => {
   const pips = PIP_POSITIONS[val] || PIP_POSITIONS[1];
   const pipPx = Math.max(5, Math.round(sizePx * 0.17));
+  const v = getDiceFaceVisuals(skin, val);
 
   return (
     <div
@@ -67,9 +112,10 @@ const DiceFace: React.FC<{ val: number; transform: string; sizePx: number }> = (
       style={{
         transform,
         backfaceVisibility: 'hidden',
-        background: 'linear-gradient(145deg, #FFFDF8 0%, #EFE4CE 55%, #D9C49E 100%)',
-        border: '1px solid rgba(180, 140, 70, 0.55)',
-        boxShadow: 'inset 0 1px 2px rgba(255,255,255,0.9), inset 0 -2px 4px rgba(100,70,30,0.25)',
+        background: v.faceBg,
+        border: v.faceBorder,
+        boxShadow: v.faceShadow,
+        backdropFilter: skin === 'crystal' ? 'blur(4px)' : undefined,
       }}
     >
       {pips.map(([left, top], i) => (
@@ -81,11 +127,8 @@ const DiceFace: React.FC<{ val: number; transform: string; sizePx: number }> = (
             height: pipPx,
             left: `${left}%`,
             top: `${top}%`,
-            background:
-              val === 1
-                ? 'radial-gradient(circle at 35% 35%, #DC2626 0%, #7F1D1D 100%)'
-                : 'radial-gradient(circle at 35% 35%, #292524 0%, #0C0A09 100%)',
-            boxShadow: 'inset 0 1px 1.5px rgba(0,0,0,0.85), 0 0.5px 0 rgba(255,255,255,0.7)',
+            background: v.pipBg,
+            boxShadow: v.pipShadow,
           }}
         />
       ))}
@@ -100,7 +143,10 @@ export const TumblingDice: React.FC<Props> = ({
   size = 'md',
   selectedDieIndex = null,
   onSelectDie,
+  skinOverride,
 }) => {
+  const { diceSkinId } = useCosmeticsPreferences();
+  const activeSkin = skinOverride || diceSkinId;
   const sizePx = size === 'sm' ? 32 : 40;
   const half = sizePx / 2;
 
@@ -174,12 +220,12 @@ export const TumblingDice: React.FC<Props> = ({
                 transition: rolling ? 'none' : 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
               }}
             >
-              <DiceFace val={1} sizePx={sizePx} transform={`translateZ(${half}px)`} />
-              <DiceFace val={6} sizePx={sizePx} transform={`rotateY(180deg) translateZ(${half}px)`} />
-              <DiceFace val={3} sizePx={sizePx} transform={`rotateY(90deg) translateZ(${half}px)`} />
-              <DiceFace val={4} sizePx={sizePx} transform={`rotateY(-90deg) translateZ(${half}px)`} />
-              <DiceFace val={2} sizePx={sizePx} transform={`rotateX(90deg) translateZ(${half}px)`} />
-              <DiceFace val={5} sizePx={sizePx} transform={`rotateX(-90deg) translateZ(${half}px)`} />
+              <DiceFace val={1} sizePx={sizePx} skin={activeSkin} transform={`translateZ(${half}px)`} />
+              <DiceFace val={6} sizePx={sizePx} skin={activeSkin} transform={`rotateY(180deg) translateZ(${half}px)`} />
+              <DiceFace val={3} sizePx={sizePx} skin={activeSkin} transform={`rotateY(90deg) translateZ(${half}px)`} />
+              <DiceFace val={4} sizePx={sizePx} skin={activeSkin} transform={`rotateY(-90deg) translateZ(${half}px)`} />
+              <DiceFace val={2} sizePx={sizePx} skin={activeSkin} transform={`rotateX(90deg) translateZ(${half}px)`} />
+              <DiceFace val={5} sizePx={sizePx} skin={activeSkin} transform={`rotateX(-90deg) translateZ(${half}px)`} />
             </div>
           </div>
         );

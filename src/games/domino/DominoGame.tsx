@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Layers, SkipForward, Trophy } from 'lucide-react';
+import { Layers, Palette, SkipForward, Trophy } from 'lucide-react';
 import { GameLaunchConfig, RoomData } from '../../types/game';
 import { GameShell } from '../../components/GameShell';
+import { TableCustomizerPopover } from '../../components/TableCustomizerPopover';
 import { useElementSize } from '../../hooks/useElementSize';
+import { useCosmeticsPreferences, WOVEN_BAIZE_GRAIN_CSS } from '../../services/cosmeticsService';
 import { soundEngine } from '../../utils/soundEngine';
 import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
@@ -113,6 +115,8 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
   const stateRef = useRef(state);
   stateRef.current = state;
 
+  const [showTableCustomizer, setShowTableCustomizer] = useState(false);
+  const { tableFelt } = useCosmeticsPreferences();
   const { ref: boardBoxRef, width: boxW, height: boxH } = useElementSize<HTMLDivElement>();
 
   const spawnScorePopup = useCallback(
@@ -385,8 +389,23 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       title="Dominoes"
       config={config}
       statusBanner={state.lastMessage}
+      victoryActive={state.roundWinner !== null || state.matchWinner !== null}
       onExit={onExit}
       onRestart={handleRestartMatch}
+      headerRightExtra={
+        <button
+          type="button"
+          onClick={() => {
+            soundEngine.uiClick();
+            setShowTableCustomizer(true);
+          }}
+          aria-label="لون الطاولة"
+          className="min-h-[40px] px-2.5 rounded-xl text-xs font-bold text-amber-100 bg-slate-900/75 border border-amber-400/35 hover:bg-amber-500/15 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+        >
+          <Palette className="w-4 h-4 text-emerald-300 shrink-0" />
+          <span>لون الطاولة</span>
+        </button>
+      }
     >
       <div className="flex-1 min-h-0 flex flex-col p-2 sm:p-3 gap-2 overflow-hidden">
         {/* Top Scoreboard & Opponent Hand Count */}
@@ -425,13 +444,16 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
           </div>
         </div>
 
-        {/* Emerald Felt Domino Table with Smart Snake Auto-Wrap */}
+        {/* Felt Domino Table with Smart Snake Auto-Wrap */}
         <div
           ref={boardBoxRef}
-          className="flex-1 min-h-0 rounded-2xl relative overflow-hidden border-2 border-amber-800/60 shadow-inner"
+          className="flex-1 min-h-0 rounded-2xl relative overflow-hidden shadow-inner"
           style={{
-            background:
-              'radial-gradient(circle at center, #156A43 0%, #0D4B2E 70%, #072B1A 100%)',
+            backgroundImage: `${WOVEN_BAIZE_GRAIN_CSS}, ${tableFelt.tableCss}`,
+            border:
+              tableFelt.id === 'obsidian'
+                ? '2px solid rgba(212, 175, 55, 0.72)'
+                : '2px solid rgba(146, 64, 14, 0.65)',
             boxShadow: 'inset 0 0 40px rgba(0,0,0,0.55)',
           }}
         >
@@ -646,6 +668,13 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
           </div>
         </div>
       )}
+      <TableCustomizerPopover
+        isOpen={showTableCustomizer}
+        onClose={() => setShowTableCustomizer(false)}
+        showTableFelt
+        showVictoryFx
+        titleAr="لون الطاولة وتأثير الفوز"
+      />
     </GameShell>
   );
 };

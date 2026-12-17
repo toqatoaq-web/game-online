@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   Eye,
+  LogOut,
   Mic,
   RotateCcw,
   RotateCw,
@@ -27,8 +28,10 @@ import {
   VoicePeerState,
 } from '../services/roomService';
 import { recordRecentOpponents } from '../services/playerProfileService';
-import { GameSocialDrawer } from './GameSocialDrawer';
+import { FloatingSocialBanner, GameSocialDrawer } from './GameSocialDrawer';
+import { FloatingVoiceControls } from './FloatingVoiceControls';
 import { TournamentBracketModal } from './TournamentBracketModal';
+import { VictoryCelebrationCanvas } from './VictoryCelebrationCanvas';
 
 const DEFAULT_LANDSCAPE_GAMES = new Set<GameId>(['pool', 'tawla31', 'domino']);
 
@@ -48,11 +51,30 @@ export function useGameShellLandscape(): GameShellLandscapeState {
   return useContext(GameShellLandscapeContext);
 }
 
+export interface GameShellSocialState {
+  openSocialChat: () => void;
+  hasUnreadSocial: boolean;
+  micEnabled: boolean;
+  latestSocialBanner: FloatingSocialBanner | null;
+}
+
+const GameShellSocialContext = createContext<GameShellSocialState>({
+  openSocialChat: () => {},
+  hasUnreadSocial: false,
+  micEnabled: false,
+  latestSocialBanner: null,
+});
+
+export function useGameShellSocial(): GameShellSocialState {
+  return useContext(GameShellSocialContext);
+}
+
 interface Props {
   title: string;
   config: GameLaunchConfig;
   landscapeRecommended?: boolean;
   statusBanner?: string;
+  victoryActive?: boolean;
   onExit: () => void;
   onRestart: () => void;
   onOnlineRematch?: () => void;
@@ -84,6 +106,7 @@ export const GameShell: React.FC<Props> = ({
   title,
   config,
   statusBanner,
+  victoryActive = false,
   onExit,
   onRestart,
   onOnlineRematch,
@@ -92,6 +115,13 @@ export const GameShell: React.FC<Props> = ({
 }) => {
   const [muted, setMuted] = useState(soundEngine.isMuted());
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [showExitConfirm, setShowExitConfirm] = useState(false);
+  const [socialOpen, setSocialOpen] = useState(false);
+  const [socialMeta, setSocialMeta] = useState<{
+    hasUnread: boolean;
+    micEnabled: boolean;
+    latestBanner: FloatingSocialBanner | null;
+  }>({ hasUnread: false, micEnabled: false, latestBanner: null });
   const [room, setRoom] = useState<RoomData | null>(null);
   const [pingMs, setPingMs] = useState<number>(24);
   const [turnSecLeft, setTurnSecLeft] = useState<number>(TURN_DURATION_SEC);
@@ -395,10 +425,30 @@ export const GameShell: React.FC<Props> = ({
       ? 'bg-amber-400 shadow-[0_0_8px_#FBBF24]'
       : 'bg-rose-500 shadow-[0_0_8px_#F43F5E]';
 
+  const openSocialChat = useCallback(() => {
+    soundEngine.uiClick();
+    setSocialOpen(true);
+  }, []);
+
+  const confirmAndExit = useCallback(() => {
+    soundEngine.uiClick();
+    setShowExitConfirm(false);
+    setLandscapeMode(false);
+    onExit();
+  }, [onExit]);
+
   return (
     <GameShellLandscapeContext.Provider
       value={{ landscapeMode, isCssRotated, toggleLandscape }}
     >
+      <GameShellSocialContext.Provider
+        value={{
+          openSocialChat,
+          hasUnreadSocial: socialMeta.hasUnread,
+          micEnabled: socialMeta.micEnabled,
+          latestSocialBanner: socialMeta.latestBanner,
+        }}
+      >
       <div
         className={
           isCssRotated
@@ -435,8 +485,7 @@ export const GameShell: React.FC<Props> = ({
               type="button"
               onClick={() => {
                 soundEngine.uiClick();
-                setLandscapeMode(false);
-                onExit();
+                setShowExitConfirm(true);
               }}
               aria-label="Back to Lobby"
               className="min-h-[44px] min-w-[44px] px-1.5 sm:px-2 flex items-center justify-center gap-1 rounded-xl text-slate-300 hover:text-amber-200 hover:bg-white/5 cursor-pointer shrink-0"
@@ -663,7 +712,71 @@ export const GameShell: React.FC<Props> = ({
         )}
 
         {/* Left-Side Floating Live Chat, 20 Emojis & 5 Shared Voice Taunts + WebRTC Mic */}
-        <GameSocialDrawer config={config} />
+        <GameSocialDrawer
+          config={config}
+          open={socialOpen}
+          onOpenChange={setSocialOpen}
+          onSocialMetaChange={setSocialMeta}
+        />
+
+        {/* Right-Side Floating Headphone & Mic WebRTC Controls */}
+        {config.mode === 'online' && config.roomCode && (
+          <FloatingVoiceControls
+            roomCode={config.roomCode}
+            playerName={
+              config.playerNames[config.localPlayerIndex ?? 0] ||
+              config.playerNames[0] ||
+              'Player'
+            }
+          />
+        )}
+
+        {/* 60 FPS Victory Particle Celebration Canvas Overlay */}
+        <VictoryCelebrationCanvas active={Boolean(victoryActive)} />
+
+        {/* Exit Match Confirmation Modal */}
+        {showExitConfirm && (
+          <div
+            onClick={() => setShowExitConfirm(false)}
+            className="fixed inset-0 z-[75] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="glass-panel rounded-2xl w-full max-w-xs p-5 space-y-4 border border-amber-400/35 shadow-2xl text-center"
+            >
+              <div className="w-12 h-12 rounded-2xl bg-rose-500/15 border border-rose-400/40 text-rose-300 flex items-center justify-center mx-auto">
+                <LogOut className="w-6 h-6" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="font-display text-base sm:text-lg font-bold text-amber-100">
+                  تأكيد الخروج من اللعبة؟
+                </h3>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  هل تريد مغادرة المباراة الحالية والعودة إلى القائمة الرئيسية؟
+                </p>
+              </div>
+              <div className="flex gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundEngine.uiClick();
+                    setShowExitConfirm(false);
+                  }}
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-700 bg-slate-900/80 hover:bg-slate-800 text-xs sm:text-sm font-bold text-slate-200 cursor-pointer"
+                >
+                  متابعة اللعب
+                </button>
+                <button
+                  type="button"
+                  onClick={confirmAndExit}
+                  className="flex-1 min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-500 text-xs sm:text-sm font-bold text-white shadow-lg cursor-pointer"
+                >
+                  تأكيد الخروج
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Live Tournament Bracket Modal (when playing inside a tournament match) */}
         {config.tournamentCode && (
@@ -726,7 +839,7 @@ export const GameShell: React.FC<Props> = ({
               <div className="flex gap-2.5">
                 <button
                   type="button"
-                  onClick={onExit}
+                  onClick={confirmAndExit}
                   className="flex-1 min-h-[44px] rounded-xl border border-slate-700 text-sm font-semibold text-slate-200 hover:bg-white/5 cursor-pointer"
                 >
                   Lobby
@@ -751,6 +864,7 @@ export const GameShell: React.FC<Props> = ({
           {children}
         </main>
       </div>
+      </GameShellSocialContext.Provider>
     </GameShellLandscapeContext.Provider>
   );
 };

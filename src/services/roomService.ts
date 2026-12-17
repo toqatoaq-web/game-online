@@ -44,19 +44,74 @@ const LOCAL_ROOMS_KEY = 'majlis_local_rooms_v1';
 const PLAYER_ID_KEY = 'majlis_player_id_v1';
 const PERSISTENT_PLAYER_ID_KEY = 'majlis_persistent_player_id_v1';
 
+function sanitizeConfigString(val: unknown): string {
+  if (typeof val !== 'string') return '';
+  return val
+    .trim()
+    .replace(/\\+["']/g, '')
+    .replace(/^["'`]+|["'`,;]+$/g, '')
+    .trim();
+}
+
+/**
+ * Firebase Realtime Database requires `databaseURL` to point strictly to the
+ * database root origin (e.g. `https://app-default-rtdb.firebaseio.com`), with
+ * no child path or trailing fragment. Strips stray quotes, child paths, and
+ * unnecessary query params while preserving `?ns=...` for custom/emulator URLs.
+ */
+export function normalizeFirebaseDatabaseUrl(rawUrl: unknown): string {
+  let cleaned = sanitizeConfigString(rawUrl);
+  if (!cleaned) return '';
+
+  if (!/^https?:\/\//i.test(cleaned) && !/^wss?:\/\//i.test(cleaned)) {
+    cleaned = `https://${cleaned.replace(/^\/+/, '')}`;
+  }
+
+  try {
+    const parsed = new URL(cleaned);
+    if (!parsed.host) return '';
+    const protocol =
+      parsed.protocol === 'ws:'
+        ? 'http:'
+        : parsed.protocol === 'wss:'
+        ? 'https:'
+        : parsed.protocol;
+    if (protocol !== 'http:' && protocol !== 'https:') return '';
+
+    const hostname = parsed.hostname.toLowerCase();
+    const ns = parsed.searchParams.get('ns');
+    const isValidRtdbHost =
+      hostname.endsWith('.firebaseio.com') ||
+      hostname.endsWith('.firebasedatabase.app') ||
+      hostname === 'localhost' ||
+      hostname === '127.0.0.1' ||
+      Boolean(ns);
+
+    if (!isValidRtdbHost) return '';
+
+    const rootOrigin = `${protocol}//${parsed.host}`;
+    return ns ? `${rootOrigin}?ns=${encodeURIComponent(ns)}` : rootOrigin;
+  } catch {
+    return '';
+  }
+}
+
 const DEFAULT_FIREBASE_CONFIG: FirebaseUserConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || '',
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '',
-  databaseURL: import.meta.env.VITE_FIREBASE_DATABASE_URL || '',
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || '',
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '',
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || '',
-  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || '',
+  apiKey: sanitizeConfigString(import.meta.env.VITE_FIREBASE_API_KEY),
+  authDomain: sanitizeConfigString(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN),
+  databaseURL: normalizeFirebaseDatabaseUrl(import.meta.env.VITE_FIREBASE_DATABASE_URL),
+  projectId: sanitizeConfigString(import.meta.env.VITE_FIREBASE_PROJECT_ID),
+  storageBucket: sanitizeConfigString(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET),
+  messagingSenderId: sanitizeConfigString(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID),
+  appId: sanitizeConfigString(import.meta.env.VITE_FIREBASE_APP_ID),
+  measurementId: sanitizeConfigString(import.meta.env.VITE_FIREBASE_MEASUREMENT_ID),
 };
 
 let firebaseApp: FirebaseApp | null = null;
 let firebaseDb: Database | null = null;
+let lastFailedConfigSig = '';
+let warnedInvalidLocalConfig = false;
+let firebaseAppCounter = 0;
 const broadcastChannel =
   typeof window !== 'undefined' && 'BroadcastChannel' in window
     ? new BroadcastChannel('majlis_royale_rooms')
@@ -88,19 +143,69 @@ export function getPersistentPlayerId(): string {
   }
 }
 
-function hasRequiredFirebaseKeys(cfg: Partial<FirebaseUserConfig> | null | undefined): cfg is FirebaseUserConfig {
-  return Boolean(cfg && cfg.apiKey && cfg.apiKey.trim() && cfg.databaseURL && cfg.databaseURL.trim());
+export function resetPersistentPlayerId(): string {
+  const newId =
+    'plr_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+  try {
+    localStorage.setItem(PERSISTENT_PLAYER_ID_KEY, newId);
+  } catch {
+    // ignore storage limits
+  }
+  return newId;
+}
+
+function normalizeFirebaseConfig(
+  cfg: Partial<FirebaseUserConfig> | null | undefined
+): FirebaseUserConfig | null {
+  if (!cfg) return null;
+  const apiKey = sanitizeConfigString(cfg.apiKey);
+  const databaseURL = normalizeFirebaseDatabaseUrl(cfg.databaseURL);
+  if (!apiKey || !databaseURL) return null;
+  const authDomain = sanitizeConfigString(cfg.authDomain);
+  const projectId = sanitizeConfigString(cfg.projectId);
+  const storageBucket = sanitizeConfigString(cfg.storageBucket);
+  const messagingSenderId = sanitizeConfigString(cfg.messagingSenderId);
+  const appId = sanitizeConfigString(cfg.appId);
+  const measurementId = sanitizeConfigString(cfg.measurementId);
+  return {
+    apiKey,
+    databaseURL,
+    ...(authDomain ? { authDomain } : {}),
+    ...(projectId ? { projectId } : {}),
+    ...(storageBucket ? { storageBucket } : {}),
+    ...(messagingSenderId ? { messagingSenderId } : {}),
+    ...(appId ? { appId } : {}),
+    ...(measurementId ? { measurementId } : {}),
+  };
 }
 
 export function getSavedFirebaseConfig(): FirebaseUserConfig | null {
   try {
     const raw = localStorage.getItem(FIREBASE_CFG_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as FirebaseUserConfig;
-    if (hasRequiredFirebaseKeys(parsed)) {
-      return parsed;
+    const parsed = JSON.parse(raw) as Partial<FirebaseUserConfig>;
+    const normalized = normalizeFirebaseConfig(parsed);
+    if (!normalized) {
+      if (!warnedInvalidLocalConfig) {
+        warnedInvalidLocalConfig = true;
+        let reason = 'invalid-config';
+        if (typeof parsed?.databaseURL === 'string' && parsed.databaseURL.trim()) {
+          try {
+            const host = new URL(parsed.databaseURL.trim()).hostname || 'invalid-host';
+            reason = `invalid-rtdb-host:${host}`;
+          } catch {
+            reason = 'malformed-databaseURL';
+          }
+        } else {
+          reason = 'missing-databaseURL';
+        }
+        console.warn(
+          `[Majlis] Ignoring invalid localStorage Firebase config (${reason}); falling back to env config.`
+        );
+      }
+      return null;
     }
-    return null;
+    return normalized;
   } catch {
     return null;
   }
@@ -109,24 +214,7 @@ export function getSavedFirebaseConfig(): FirebaseUserConfig | null {
 export function getActiveFirebaseConfig(): FirebaseUserConfig | null {
   const saved = getSavedFirebaseConfig();
   if (saved) return saved;
-  if (hasRequiredFirebaseKeys(DEFAULT_FIREBASE_CONFIG)) {
-    const clean: FirebaseUserConfig = {
-      apiKey: DEFAULT_FIREBASE_CONFIG.apiKey.trim(),
-      databaseURL: DEFAULT_FIREBASE_CONFIG.databaseURL.trim(),
-      ...(DEFAULT_FIREBASE_CONFIG.authDomain ? { authDomain: DEFAULT_FIREBASE_CONFIG.authDomain.trim() } : {}),
-      ...(DEFAULT_FIREBASE_CONFIG.projectId ? { projectId: DEFAULT_FIREBASE_CONFIG.projectId.trim() } : {}),
-      ...(DEFAULT_FIREBASE_CONFIG.storageBucket ? { storageBucket: DEFAULT_FIREBASE_CONFIG.storageBucket.trim() } : {}),
-      ...(DEFAULT_FIREBASE_CONFIG.messagingSenderId
-        ? { messagingSenderId: DEFAULT_FIREBASE_CONFIG.messagingSenderId.trim() }
-        : {}),
-      ...(DEFAULT_FIREBASE_CONFIG.appId ? { appId: DEFAULT_FIREBASE_CONFIG.appId.trim() } : {}),
-      ...(DEFAULT_FIREBASE_CONFIG.measurementId
-        ? { measurementId: DEFAULT_FIREBASE_CONFIG.measurementId.trim() }
-        : {}),
-    };
-    return clean;
-  }
-  return null;
+  return normalizeFirebaseConfig(DEFAULT_FIREBASE_CONFIG);
 }
 
 export function isFirebaseConfigured(): boolean {
@@ -141,20 +229,8 @@ export function parseFirebaseConfigInput(rawInput: string): FirebaseUserConfig |
   if (!trimmed) return null;
   try {
     const parsed = JSON.parse(trimmed) as Partial<FirebaseUserConfig>;
-    if (parsed.apiKey && parsed.databaseURL) {
-      return {
-        apiKey: String(parsed.apiKey).trim(),
-        databaseURL: String(parsed.databaseURL).trim(),
-        ...(parsed.projectId ? { projectId: String(parsed.projectId).trim() } : {}),
-        ...(parsed.authDomain ? { authDomain: String(parsed.authDomain).trim() } : {}),
-        ...(parsed.storageBucket ? { storageBucket: String(parsed.storageBucket).trim() } : {}),
-        ...(parsed.messagingSenderId
-          ? { messagingSenderId: String(parsed.messagingSenderId).trim() }
-          : {}),
-        ...(parsed.appId ? { appId: String(parsed.appId).trim() } : {}),
-        ...(parsed.measurementId ? { measurementId: String(parsed.measurementId).trim() } : {}),
-      };
-    }
+    const normalized = normalizeFirebaseConfig(parsed);
+    if (normalized) return normalized;
   } catch {
     // Fallback: extract object literal keys from JS snippet
     const start = trimmed.indexOf('{');
@@ -166,26 +242,17 @@ export function parseFirebaseConfigInput(rawInput: string): FirebaseUserConfig |
         const m = body.match(re);
         return m ? m[1].trim() : undefined;
       };
-      const apiKey = extract('apiKey');
-      const databaseURL = extract('databaseURL');
-      const projectId = extract('projectId');
-      const authDomain = extract('authDomain');
-      const storageBucket = extract('storageBucket');
-      const messagingSenderId = extract('messagingSenderId');
-      const appId = extract('appId');
-      const measurementId = extract('measurementId');
-      if (apiKey && databaseURL) {
-        return {
-          apiKey,
-          databaseURL,
-          ...(projectId ? { projectId } : {}),
-          ...(authDomain ? { authDomain } : {}),
-          ...(storageBucket ? { storageBucket } : {}),
-          ...(messagingSenderId ? { messagingSenderId } : {}),
-          ...(appId ? { appId } : {}),
-          ...(measurementId ? { measurementId } : {}),
-        };
-      }
+      const normalized = normalizeFirebaseConfig({
+        apiKey: extract('apiKey'),
+        databaseURL: extract('databaseURL'),
+        projectId: extract('projectId'),
+        authDomain: extract('authDomain'),
+        storageBucket: extract('storageBucket'),
+        messagingSenderId: extract('messagingSenderId'),
+        appId: extract('appId'),
+        measurementId: extract('measurementId'),
+      });
+      if (normalized) return normalized;
     }
   }
   return null;
@@ -193,6 +260,7 @@ export function parseFirebaseConfigInput(rawInput: string): FirebaseUserConfig |
 
 export async function saveFirebaseConfig(config: FirebaseUserConfig | null): Promise<boolean> {
   try {
+    lastFailedConfigSig = '';
     if (firebaseApp) {
       await deleteApp(firebaseApp).catch(() => {});
       firebaseApp = null;
@@ -202,7 +270,9 @@ export async function saveFirebaseConfig(config: FirebaseUserConfig | null): Pro
       localStorage.removeItem(FIREBASE_CFG_KEY);
       return initFirebaseFromSaved();
     }
-    localStorage.setItem(FIREBASE_CFG_KEY, JSON.stringify(config));
+    const normalized = normalizeFirebaseConfig(config);
+    if (!normalized) return false;
+    localStorage.setItem(FIREBASE_CFG_KEY, JSON.stringify(normalized));
     return initFirebaseFromSaved();
   } catch {
     return false;
@@ -212,16 +282,56 @@ export async function saveFirebaseConfig(config: FirebaseUserConfig | null): Pro
 export function initFirebaseFromSaved(): boolean {
   const cfg = getActiveFirebaseConfig();
   if (!cfg) return false;
+  const normalizedUrl = normalizeFirebaseDatabaseUrl(cfg.databaseURL);
+  if (!normalizedUrl) return false;
+
+  // Double-check root path before calling Firebase SDK so @firebase/database never logs fatal child-path errors
   try {
-    const existing = getApps().find((a) => a.name === 'majlis-rtdb');
-    if (existing) {
-      firebaseApp = existing;
-    } else {
-      firebaseApp = initializeApp(cfg, 'majlis-rtdb');
+    const check = new URL(normalizedUrl);
+    if (check.pathname !== '/' && check.pathname !== '') {
+      return false;
     }
-    firebaseDb = getDatabase(firebaseApp);
+  } catch {
+    return false;
+  }
+
+  const safeCfg: FirebaseUserConfig = { ...cfg, databaseURL: normalizedUrl };
+  const sig = `${safeCfg.apiKey}|${safeCfg.databaseURL}`;
+  if (lastFailedConfigSig === sig) return false;
+
+  let candidateApp: FirebaseApp | null = null;
+  try {
+    const majlisApps = getApps().filter(
+      (a) => a.name === 'majlis-rtdb' || a.name.startsWith('majlis-rtdb-')
+    );
+    const matching = majlisApps.find(
+      (a) =>
+        a.options.databaseURL === safeCfg.databaseURL &&
+        a.options.apiKey === safeCfg.apiKey
+    );
+
+    if (matching) {
+      candidateApp = matching;
+    } else {
+      for (const stale of majlisApps) {
+        void deleteApp(stale).catch(() => {});
+      }
+      const primaryInUse = getApps().some((a) => a.name === 'majlis-rtdb');
+      const appName = primaryInUse
+        ? `majlis-rtdb-${++firebaseAppCounter}`
+        : 'majlis-rtdb';
+      candidateApp = initializeApp(safeCfg, appName);
+    }
+
+    firebaseApp = candidateApp;
+    firebaseDb = getDatabase(firebaseApp, safeCfg.databaseURL);
+    lastFailedConfigSig = '';
     return true;
   } catch {
+    lastFailedConfigSig = sig;
+    if (candidateApp) {
+      void deleteApp(candidateApp).catch(() => {});
+    }
     firebaseApp = null;
     firebaseDb = null;
     return false;
@@ -1495,7 +1605,7 @@ export async function findOrWaitQuickMatch(params: {
 }
 
 // ============================================================================
-// WEBRTC VOICE SIGNALING (rooms/{roomCode}/webrtcSignals)
+// WEBRTC VOICE SIGNALING (rooms/{roomCode}/voicePeers & voiceSignaling)
 // ============================================================================
 
 export interface VoicePeerState {
@@ -1504,6 +1614,20 @@ export interface VoicePeerState {
   micActive: boolean;
   speaking: boolean;
   updatedAt: number;
+}
+
+export interface VoiceSdpPayload {
+  type: 'offer' | 'answer';
+  sdp: string;
+  fromId: string;
+  sessionId: string;
+  updatedAt: number;
+}
+
+export interface VoicePairSignalingData {
+  offer?: VoiceSdpPayload;
+  answer?: VoiceSdpPayload;
+  [candidateBucket: `candidates_${string}`]: Record<string, RTCIceCandidateInit> | undefined;
 }
 
 export interface WebRtcSignalMessage {
@@ -1516,6 +1640,10 @@ export interface WebRtcSignalMessage {
   timestamp: number;
 }
 
+export function getVoicePairKey(idA: string, idB: string): string {
+  return [idA, idB].sort().join('__');
+}
+
 export async function setVoicePeerState(
   roomCode: string,
   state: Omit<VoicePeerState, 'id'>
@@ -1525,9 +1653,9 @@ export async function setVoicePeerState(
   const payload: VoicePeerState = { id: myId, ...state };
 
   if (isFirebaseConnected() && firebaseDb) {
-    const peerRef = ref(firebaseDb, `rooms/${cleanCode}/webrtcSignals/peers/${myId}`);
-    await set(peerRef, payload);
+    const peerRef = ref(firebaseDb, `rooms/${cleanCode}/voicePeers/${myId}`);
     onDisconnect(peerRef).remove().catch(() => {});
+    await set(peerRef, payload).catch(() => {});
   }
 }
 
@@ -1535,9 +1663,28 @@ export async function removeVoicePeerState(roomCode: string): Promise<void> {
   const cleanCode = roomCode.trim().toUpperCase();
   const myId = getOrCreatePlayerId();
   if (isFirebaseConnected() && firebaseDb) {
-    await set(ref(firebaseDb, `rooms/${cleanCode}/webrtcSignals/peers/${myId}`), null).catch(
-      () => {}
-    );
+    await set(ref(firebaseDb, `rooms/${cleanCode}/voicePeers/${myId}`), null).catch(() => {});
+    try {
+      const sigRootRef = ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling`);
+      const snap = await get(sigRootRef);
+      if (snap.exists()) {
+        const allPairs = snap.val() as Record<string, unknown>;
+        const removals: Promise<void>[] = [];
+        for (const pairKey of Object.keys(allPairs)) {
+          const parts = pairKey.split('__');
+          if (parts.includes(myId) && firebaseDb) {
+            removals.push(
+              set(ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}`), null).catch(
+                () => {}
+              )
+            );
+          }
+        }
+        await Promise.all(removals);
+      }
+    } catch {
+      // ignore cleanup failures
+    }
   }
 }
 
@@ -1550,55 +1697,90 @@ export function subscribeToVoicePeers(
     cb({});
     return () => {};
   }
-  const peersRef = ref(firebaseDb, `rooms/${cleanCode}/webrtcSignals/peers`);
+  const peersRef = ref(firebaseDb, `rooms/${cleanCode}/voicePeers`);
   const unsub = onValue(peersRef, (snap) => {
     cb((snap.exists() ? snap.val() : {}) as Record<string, VoicePeerState>);
   });
   return () => unsub();
 }
 
-export async function sendWebRtcSignal(
+export async function initVoicePairAsCallerOffer(
   roomCode: string,
-  msg: Omit<WebRtcSignalMessage, 'id' | 'timestamp'>
+  pairKey: string,
+  offer: VoiceSdpPayload
 ): Promise<void> {
   const cleanCode = roomCode.trim().toUpperCase();
   if (!isFirebaseConnected() || !firebaseDb) return;
-  const payload: WebRtcSignalMessage = {
-    ...msg,
-    id: `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
-    timestamp: Date.now(),
-  };
-  await push(ref(firebaseDb, `rooms/${cleanCode}/webrtcSignals/messages/${msg.toId}`), payload);
+  const pairRef = ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}`);
+  onDisconnect(pairRef).remove().catch(() => {});
+  await set(pairRef, { offer }).catch(() => {});
+}
+
+export async function setVoicePairAnswer(
+  roomCode: string,
+  pairKey: string,
+  answer: VoiceSdpPayload
+): Promise<void> {
+  const cleanCode = roomCode.trim().toUpperCase();
+  if (!isFirebaseConnected() || !firebaseDb) return;
+  const pairRef = ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}`);
+  onDisconnect(pairRef).remove().catch(() => {});
+  await set(ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}/answer`), answer).catch(
+    () => {}
+  );
+}
+
+export async function addVoicePairCandidate(
+  roomCode: string,
+  pairKey: string,
+  fromId: string,
+  candidate: RTCIceCandidateInit
+): Promise<void> {
+  const cleanCode = roomCode.trim().toUpperCase();
+  if (!isFirebaseConnected() || !firebaseDb) return;
+  const bucketRef = ref(
+    firebaseDb,
+    `rooms/${cleanCode}/voiceSignaling/${pairKey}/candidates_${fromId}`
+  );
+  await push(bucketRef, candidate).catch(() => {});
+}
+
+export async function clearVoicePairSignaling(
+  roomCode: string,
+  pairKey: string
+): Promise<void> {
+  const cleanCode = roomCode.trim().toUpperCase();
+  if (!isFirebaseConnected() || !firebaseDb) return;
+  await set(ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}`), null).catch(() => {});
+}
+
+export function subscribeToVoicePairSignaling(
+  roomCode: string,
+  pairKey: string,
+  cb: (data: VoicePairSignalingData | null) => void
+): () => void {
+  const cleanCode = roomCode.trim().toUpperCase();
+  if (!isFirebaseConnected() || !firebaseDb) {
+    cb(null);
+    return () => {};
+  }
+  const pairRef = ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}`);
+  const unsub = onValue(pairRef, (snap) => {
+    cb(snap.exists() ? (snap.val() as VoicePairSignalingData) : null);
+  });
+  return () => unsub();
+}
+
+export async function sendWebRtcSignal(
+  _roomCode: string,
+  _msg: Omit<WebRtcSignalMessage, 'id' | 'timestamp'>
+): Promise<void> {
+  // Retained only for legacy compatibility
 }
 
 export function subscribeToWebRtcSignals(
-  roomCode: string,
-  onSignal: (msg: WebRtcSignalMessage) => void
+  _roomCode: string,
+  _onSignal: (msg: WebRtcSignalMessage) => void
 ): () => void {
-  const cleanCode = roomCode.trim().toUpperCase();
-  const myId = getOrCreatePlayerId();
-  if (!isFirebaseConnected() || !firebaseDb) return () => {};
-
-  const inboxRef = ref(firebaseDb, `rooms/${cleanCode}/webrtcSignals/messages/${myId}`);
-  const seen = new Set<string>();
-  const startCutoff = Date.now() - 8000;
-
-  const unsub = onValue(inboxRef, (snap) => {
-    if (!snap.exists()) return;
-    const raw = snap.val() as Record<string, WebRtcSignalMessage>;
-    for (const [pushKey, msg] of Object.entries(raw)) {
-      if (!msg || seen.has(pushKey)) continue;
-      seen.add(pushKey);
-      if (msg.timestamp >= startCutoff) {
-        onSignal(msg);
-      }
-      // Remove processed signal message to keep RTDB tiny
-      if (firebaseDb) {
-        set(ref(firebaseDb, `rooms/${cleanCode}/webrtcSignals/messages/${myId}/${pushKey}`), null).catch(
-          () => {}
-        );
-      }
-    }
-  });
-  return () => unsub();
+  return () => {};
 }

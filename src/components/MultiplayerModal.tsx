@@ -48,6 +48,7 @@ import {
   getEquippedTitleLabel,
   loadPlayerProfile,
 } from '../services/playerProfileService';
+import { FloatingVoiceControls } from './FloatingVoiceControls';
 import { TournamentBracketModal } from './TournamentBracketModal';
 import { soundEngine } from '../utils/soundEngine';
 
@@ -917,6 +918,12 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
               Waiting for host to start the match...
             </div>
           )}
+
+          <FloatingVoiceControls
+            roomCode={activeRoom.code}
+            playerName={nickname.trim() || 'Player'}
+            zClassName={embedded ? 'z-40' : 'z-[55]'}
+          />
         </div>
       )}
       {activeTournamentCode && (

@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Award, Check, Cloud, Coins, Flame, HardDrive, Trophy, X } from 'lucide-react';
+import { Award, Check, Cloud, Coins, Flame, HardDrive, Sparkles, Trophy, UserPlus, X } from 'lucide-react';
 import {
   PLAYER_AVATARS,
   PlayerProfile,
+  createNewPlayerCharacter,
   getEquippedTitleLabel,
   getLevelProgress,
   updatePlayerIdentity,
 } from '../services/playerProfileService';
+import { VICTORY_FX_PRESETS, useCosmeticsPreferences } from '../services/cosmeticsService';
 import { isFirebaseConnected } from '../services/roomService';
 import { GameId } from '../types/game';
 import { soundEngine } from '../utils/soundEngine';
@@ -37,10 +39,21 @@ export const PlayerProfileModal: React.FC<Props> = ({
   const [avatar, setAvatar] = useState(profile.avatar);
   const [saving, setSaving] = useState(false);
 
+  // New Character flow
+  const [creatingChar, setCreatingChar] = useState(false);
+  const [newCharName, setNewCharName] = useState('');
+  const [newCharAvatar, setNewCharAvatar] = useState<string>(PLAYER_AVATARS[1]);
+  const [creatingBusy, setCreatingBusy] = useState(false);
+
+  const { victoryFxId, setVictoryFxId } = useCosmeticsPreferences();
+
   useEffect(() => {
     if (isOpen) {
       setNickname(profile.nickname);
       setAvatar(profile.avatar);
+      setCreatingChar(false);
+      setNewCharName('');
+      setNewCharAvatar(PLAYER_AVATARS[1]);
     }
   }, [isOpen, profile.nickname, profile.avatar]);
 
@@ -60,6 +73,17 @@ export const PlayerProfileModal: React.FC<Props> = ({
     soundEngine.uiClick();
     await updatePlayerIdentity(nickname, avatar);
     setSaving(false);
+    onClose();
+  };
+
+  const handleCreateCharacter = async () => {
+    const cleanName = newCharName.trim();
+    if (!cleanName || creatingBusy) return;
+    setCreatingBusy(true);
+    soundEngine.winFanfare();
+    await createNewPlayerCharacter(cleanName, newCharAvatar);
+    setCreatingBusy(false);
+    setCreatingChar(false);
     onClose();
   };
 
@@ -117,7 +141,7 @@ export const PlayerProfileModal: React.FC<Props> = ({
               </div>
               <span className="font-mono-tabular text-xs sm:text-sm font-bold text-amber-300 flex items-center gap-1">
                 <Coins className="w-3.5 h-3.5" />
-                <span>{profile.coins} 🪙</span>
+                <span>{profile.coins.toLocaleString()} 🪙</span>
               </span>
             </div>
 
@@ -181,6 +205,37 @@ export const PlayerProfileModal: React.FC<Props> = ({
             </div>
           </div>
 
+          {/* Victory FX Customizer */}
+          <div className="rounded-xl bg-slate-900/75 border border-amber-400/25 p-2.5 space-y-1.5">
+            <div className="text-[11px] font-bold text-amber-200 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+              <span>تأثير الفوز · Victory FX</span>
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {VICTORY_FX_PRESETS.map((fx) => {
+                const selected = victoryFxId === fx.id;
+                return (
+                  <button
+                    key={fx.id}
+                    type="button"
+                    onClick={() => {
+                      soundEngine.uiClick();
+                      setVictoryFxId(fx.id);
+                    }}
+                    className={`min-h-[42px] rounded-xl px-1.5 py-1.5 text-center border transition cursor-pointer flex flex-col items-center justify-center gap-0.5 ${
+                      selected
+                        ? 'bg-amber-500/20 border-amber-400 text-amber-100 shadow-[0_0_10px_rgba(251,191,36,0.2)]'
+                        : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-slate-600'
+                    }`}
+                  >
+                    <span className="text-base leading-none">{fx.icon}</span>
+                    <span className="text-[10px] font-bold truncate max-w-full">{fx.nameAr}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Nickname (16px min font size) */}
           <div>
             <label className="block text-xs font-medium text-slate-300 mb-1">
@@ -238,6 +293,76 @@ export const PlayerProfileModal: React.FC<Props> = ({
               <Award className="w-4 h-4 text-amber-300" />
               <span>الأوسمة والمهام اليومية والخصوم</span>
             </button>
+          )}
+
+          {/* Create New Character Section */}
+          {!creatingChar ? (
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.uiClick();
+                setCreatingChar(true);
+              }}
+              className="w-full min-h-[44px] rounded-xl border border-emerald-400/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-200 text-xs sm:text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <UserPlus className="w-4 h-4 text-emerald-300" />
+              <span>إنشاء شخصية جديدة</span>
+            </button>
+          ) : (
+            <div className="rounded-xl bg-emerald-950/35 border border-emerald-400/40 p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-emerald-200 flex items-center gap-1.5">
+                  <UserPlus className="w-3.5 h-3.5" />
+                  <span>شخصية جديدة (تبدأ من المستوى ١)</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCreatingChar(false)}
+                  className="min-h-[32px] min-w-[32px] rounded-lg text-slate-400 hover:text-white flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <input
+                type="text"
+                value={newCharName}
+                onChange={(e) => setNewCharName(e.target.value)}
+                maxLength={18}
+                placeholder="اسم الشخصية الجديدة..."
+                className="w-full min-h-[44px] rounded-xl bg-slate-900/95 border border-emerald-400/40 px-3 py-2 text-base text-slate-100 focus:outline-none focus:border-emerald-300"
+              />
+              <div className="grid grid-cols-4 gap-1.5">
+                {PLAYER_AVATARS.map((emo) => {
+                  const sel = newCharAvatar === emo;
+                  return (
+                    <button
+                      key={`new-${emo}`}
+                      type="button"
+                      onClick={() => {
+                        soundEngine.uiClick();
+                        setNewCharAvatar(emo);
+                      }}
+                      className={`min-h-[40px] rounded-lg text-lg flex items-center justify-center border cursor-pointer ${
+                        sel
+                          ? 'bg-emerald-500/25 border-emerald-300'
+                          : 'bg-slate-900/75 border-slate-800 hover:border-slate-600'
+                      }`}
+                    >
+                      {emo}
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                disabled={!newCharName.trim() || creatingBusy}
+                onClick={handleCreateCharacter}
+                className="w-full min-h-[44px] rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 text-slate-950 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Check className="w-4 h-4" />
+                <span>{creatingBusy ? 'جاري الإنشاء...' : 'تأكيد إنشاء الشخصية الجديدة'}</span>
+              </button>
+            </div>
           )}
 
           <button
