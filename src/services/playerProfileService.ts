@@ -14,6 +14,7 @@ import {
   isFirebaseConnected,
   resetPersistentPlayerId,
 } from './roomService';
+import { ensureServerBackendChecked, isServerBackendConnected, serverApiJson } from './serverRealtimeClient';
 
 export const XP_PER_LEVEL = 250;
 export const XP_WIN_REWARD = 100;
@@ -652,16 +653,31 @@ export async function pushPlayerProfileToCloud(profile: PlayerProfile): Promise<
   safeWriteLocalStorage(PROFILE_STORAGE_KEY, JSON.stringify(profile));
   emitProfileUpdated(profile);
 
-  if (!isFirebaseConnected()) return false;
-  const db = getFirebaseDb();
-  if (!db) return false;
-
-  try {
-    await set(ref(db, `players/${profile.playerId}`), profile);
-    return true;
-  } catch {
-    return false;
+  if (isFirebaseConnected()) {
+    const db = getFirebaseDb();
+    if (db) {
+      try {
+        await set(ref(db, `players/${profile.playerId}`), profile);
+        return true;
+      } catch {
+        return false;
+      }
+    }
   }
+
+  if (isServerBackendConnected() || (await ensureServerBackendChecked())) {
+    try {
+      await serverApiJson(`/api/players/${profile.playerId}`, {
+        method: 'PUT',
+        body: JSON.stringify(profile),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
 }
 
 export function subscribePlayerProfile(
@@ -1158,6 +1174,24 @@ export async function fetchTopPlayersLeaderboard(maxCount = 20): Promise<Leaderb
   });
 
   if (!isFirebaseConnected()) {
+    if (isServerBackendConnected() || (await ensureServerBackendChecked())) {
+      try {
+        const { status, data } = await serverApiJson<{ players?: Array<Partial<PlayerProfile>> }>(
+          `/api/players/leaderboard/top?limit=${maxCount}`
+        );
+        if (status === 200 && Array.isArray(data.players)) {
+          const list = data.players.map((p) => toEntry(p, p.playerId || 'unknown'));
+          if (!list.some((e) => e.playerId === local.playerId) && list.length < maxCount) {
+            list.push(toEntry(local, local.playerId));
+          }
+          return list
+            .sort((a, b) => (b.xp !== a.xp ? b.xp - a.xp : b.totalWins - a.totalWins))
+            .slice(0, maxCount);
+        }
+      } catch {
+        // fall through to local entry
+      }
+    }
     return [toEntry(local, local.playerId)];
   }
 

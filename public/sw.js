@@ -1,4 +1,4 @@
-const CACHE_NAME = 'amir-games-v5';
+const CACHE_NAME = 'amir-games-v6';
 const PRECACHE_BUNDLES = /*__PRECACHE_BUNDLES__*/[];
 const CORE_ASSETS = [
   '/',
@@ -43,12 +43,14 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  // Bypass non-HTTP schemes, Vite dev modules, and live Firebase Realtime Database / Google APIs
+  // Bypass non-HTTP schemes, Vite dev modules, live backend API/WS routes, and Firebase / Google APIs
   if (
     !url.protocol.startsWith('http') ||
     url.hostname.includes('firebaseio.com') ||
     url.hostname.includes('firebasedatabase.app') ||
     url.hostname.includes('googleapis.com') ||
+    url.pathname.startsWith('/api/') ||
+    url.pathname === '/ws' ||
     url.pathname.startsWith('/src/') ||
     url.pathname.startsWith('/@vite') ||
     url.pathname.startsWith('/@react-refresh') ||

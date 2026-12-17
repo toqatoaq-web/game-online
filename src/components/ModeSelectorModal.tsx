@@ -55,6 +55,7 @@ export const ModeSelectorModal: React.FC<Props> = ({
   const [chessTimeControl, setChessTimeControl] = useState<ChessTimeControl>('rapid10');
   const [koutchinaMode, setKoutchinaMode] = useState<KoutchinaMode>('basra');
   const [searchingQuickMatch, setSearchingQuickMatch] = useState(false);
+  const [quickMatchError, setQuickMatchError] = useState('');
   const quickMatchCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -171,55 +172,74 @@ export const ModeSelectorModal: React.FC<Props> = ({
 
           {/* One-Tap Quick Matchmaking ("لعب عشوائي سريع") */}
           {!searchingQuickMatch ? (
-            <button
-              type="button"
-              onClick={async () => {
-                soundEngine.uiClick();
-                setSearchingQuickMatch(true);
-                const profile = loadPlayerProfile();
-                const titleLabel = getEquippedTitleLabel(profile);
-                const stop = await findOrWaitQuickMatch({
-                  gameId: game.id,
-                  playerName: playerName.trim() || profile.nickname || 'Player',
-                  avatar: profile.avatar,
-                  titleLabel,
-                  gameConfig: {
-                    ludoVariant: game.id === 'ludo' ? '2p' : ludoVariant,
-                    dominoRuleset,
-                    dominoTarget,
-                    chessTimeControl,
-                    koutchinaMode,
-                  },
-                  onMatched: ({ room, seatIndex, isHost }) => {
-                    quickMatchCleanupRef.current = null;
-                    setSearchingQuickMatch(false);
-                    const playersArr = Object.values(room.players || {}).sort(
-                      (a, b) => a.seatIndex - b.seatIndex
-                    );
-                    onLaunch({
+            <div className="space-y-1.5">
+              <button
+                type="button"
+                onClick={async () => {
+                  soundEngine.uiClick();
+                  setQuickMatchError('');
+                  setSearchingQuickMatch(true);
+                  try {
+                    const profile = loadPlayerProfile();
+                    const titleLabel = getEquippedTitleLabel(profile);
+                    const stop = await findOrWaitQuickMatch({
                       gameId: game.id,
-                      mode: 'online',
-                      difficulty: 'medium',
-                      playerCount: room.maxPlayers,
-                      playerNames: playersArr.map((p) => p.name),
-                      ludoVariant: room.gameConfig?.ludoVariant || '2p',
-                      dominoRuleset: room.gameConfig?.dominoRuleset || dominoRuleset,
-                      dominoTarget: room.gameConfig?.dominoTarget || dominoTarget,
-                      chessTimeControl: room.gameConfig?.chessTimeControl || chessTimeControl,
-                      koutchinaMode: room.gameConfig?.koutchinaMode || koutchinaMode,
-                      roomCode: room.code,
-                      localPlayerIndex: seatIndex,
-                      isHost,
+                      playerName: playerName.trim() || profile.nickname || 'Player',
+                      avatar: profile.avatar,
+                      titleLabel,
+                      gameConfig: {
+                        ludoVariant: game.id === 'ludo' ? '2p' : ludoVariant,
+                        dominoRuleset,
+                        dominoTarget,
+                        chessTimeControl,
+                        koutchinaMode,
+                      },
+                      onMatched: ({ room, seatIndex, isHost }) => {
+                        quickMatchCleanupRef.current = null;
+                        setSearchingQuickMatch(false);
+                        const playersArr = Object.values(room.players || {}).sort(
+                          (a, b) => a.seatIndex - b.seatIndex
+                        );
+                        onLaunch({
+                          gameId: game.id,
+                          mode: 'online',
+                          difficulty: 'medium',
+                          playerCount: room.maxPlayers,
+                          playerNames: playersArr.map((p) => p.name),
+                          ludoVariant: room.gameConfig?.ludoVariant || '2p',
+                          dominoRuleset: room.gameConfig?.dominoRuleset || dominoRuleset,
+                          dominoTarget: room.gameConfig?.dominoTarget || dominoTarget,
+                          chessTimeControl: room.gameConfig?.chessTimeControl || chessTimeControl,
+                          koutchinaMode: room.gameConfig?.koutchinaMode || koutchinaMode,
+                          roomCode: room.code,
+                          localPlayerIndex: seatIndex,
+                          isHost,
+                        });
+                      },
                     });
-                  },
-                });
-                quickMatchCleanupRef.current = stop;
-              }}
-              className="w-full min-h-[46px] rounded-xl bg-gradient-to-r from-emerald-600/30 via-emerald-500/20 to-amber-500/25 hover:from-emerald-600/40 hover:to-amber-500/35 border border-emerald-400/50 text-emerald-100 text-xs sm:text-sm font-bold flex items-center justify-center gap-2 cursor-pointer transition shadow-md"
-            >
-              <Zap className="w-4 h-4 text-amber-300 shrink-0" />
-              <span>لعب عشوائي سريع (ضد منافس أونلاين)</span>
-            </button>
+                    quickMatchCleanupRef.current = stop;
+                  } catch (err) {
+                    setSearchingQuickMatch(false);
+                    setQuickMatchError(
+                      err instanceof Error ? err.message : 'تعذر الاتصال بسيرفر اللعب الأونلاين.'
+                    );
+                    soundEngine.foulBuzz();
+                  }
+                }}
+                className="w-full min-h-[46px] rounded-xl bg-gradient-to-r from-emerald-600/30 via-emerald-500/20 to-amber-500/25 hover:from-emerald-600/40 hover:to-amber-500/35 border border-emerald-400/50 text-emerald-100 text-xs sm:text-sm font-bold flex items-center justify-center gap-2 cursor-pointer transition shadow-md"
+              >
+                <Zap className="w-4 h-4 text-amber-300 shrink-0" />
+                <span>لعب عشوائي سريع (ضد منافس أونلاين)</span>
+              </button>
+              {quickMatchError && (
+                <p
+                  dir="rtl"
+                  className="text-xs font-semibold text-rose-300 bg-rose-500/15 border border-rose-500/35 rounded-xl px-3 py-2"
+                >
+                  {quickMatchError}
+                </p>
+              )}
+            </div>
           ) : (
             <div className="w-full rounded-xl bg-emerald-500/15 border border-emerald-400/50 px-3 py-2 flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-bold text-emerald-200">

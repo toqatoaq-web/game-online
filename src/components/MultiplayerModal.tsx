@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Check,
@@ -30,6 +30,7 @@ import { KOUTCHINA_MODES } from '../games/koutchina/types';
 import {
   cleanupExpiredRooms,
   createRoom,
+  extractRoomCodeInput,
   generateRoomCode,
   getOrCreatePlayerId,
   isFirebaseConfigured,
@@ -39,6 +40,11 @@ import {
   subscribeToRoom,
   updateRoomState,
 } from '../services/roomService';
+import {
+  ensureServerBackendChecked,
+  isServerBackendConnected,
+  subscribeServerBackendStatus,
+} from '../services/serverRealtimeClient';
 import {
   createTournament,
   joinTournament,
@@ -116,9 +122,37 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
   const [canSpectate, setCanSpectate] = useState(false);
   const [roomBusy, setRoomBusy] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [serverActive, setServerActive] = useState(() => isServerBackendConnected());
+
+  const onLaunchRef = useRef(onLaunch);
+  onLaunchRef.current = onLaunch;
+  const launchedRoomCodeRef = useRef<string | null>(null);
+  const latestMatchCfgRef = useRef({
+    ludoVariant,
+    dominoRuleset,
+    dominoTarget,
+    chessTimeControl,
+    koutchinaMode,
+    localSeatIndex,
+  });
+  latestMatchCfgRef.current = {
+    ludoVariant,
+    dominoRuleset,
+    dominoTarget,
+    chessTimeControl,
+    koutchinaMode,
+    localSeatIndex,
+  };
 
   const maxPlayers =
     game.id === 'ludo' ? (ludoVariant === '2p' ? 2 : 4) : 2;
+
+  useEffect(() => {
+    const sync = () => setServerActive(isServerBackendConnected());
+    const unsub = subscribeServerBackendStatus(sync);
+    void ensureServerBackendChecked().then(() => sync());
+    return () => unsub();
+  }, []);
 
   useEffect(() => {
     void cleanupExpiredRooms();
@@ -126,56 +160,60 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
 
   useEffect(() => {
     if (initialRoomCode) {
-      setJoinCode(initialRoomCode.toUpperCase());
+      setJoinCode(extractRoomCodeInput(initialRoomCode));
       setRoomAction('join');
     } else if (initialTournamentCode) {
-      setJoinCode(initialTournamentCode.toUpperCase());
-      setActiveTournamentCode(initialTournamentCode.toUpperCase());
+      const cleanT = extractRoomCodeInput(initialTournamentCode);
+      setJoinCode(cleanT);
+      setActiveTournamentCode(cleanT);
       setRoomAction('join');
     }
   }, [initialRoomCode, initialTournamentCode]);
 
   useEffect(() => {
-    if (!activeRoom?.code) return;
-    const unsub = subscribeToRoom(activeRoom.code, (updated) => {
+    if (!activeRoom?.code) {
+      launchedRoomCodeRef.current = null;
+      return;
+    }
+    const targetCode = activeRoom.code;
+    const unsub = subscribeToRoom(targetCode, (updated) => {
       if (!updated) return;
       setActiveRoom(updated);
-      if (updated.status === 'playing') {
+      if (updated.status === 'playing' && launchedRoomCodeRef.current !== updated.code) {
+        launchedRoomCodeRef.current = updated.code;
         const playersArr = Object.values(updated.players || {}).sort(
           (a, b) => a.seatIndex - b.seatIndex
         );
         const names = playersArr.map((p) => p.name);
         const myId = getOrCreatePlayerId();
         const me = updated.players?.[myId];
-        onLaunch({
+        const cfg = latestMatchCfgRef.current;
+        onLaunchRef.current({
           gameId: game.id,
           mode: 'online',
           difficulty: 'medium',
           playerCount: updated.maxPlayers,
           playerNames: names,
-          ludoVariant: updated.gameConfig?.ludoVariant || ludoVariant,
-          dominoRuleset: updated.gameConfig?.dominoRuleset || dominoRuleset,
-          dominoTarget: updated.gameConfig?.dominoTarget || dominoTarget,
-          chessTimeControl: updated.gameConfig?.chessTimeControl || chessTimeControl,
-          koutchinaMode: updated.gameConfig?.koutchinaMode || koutchinaMode,
+          ludoVariant: updated.gameConfig?.ludoVariant || cfg.ludoVariant,
+          dominoRuleset: updated.gameConfig?.dominoRuleset || cfg.dominoRuleset,
+          dominoTarget: updated.gameConfig?.dominoTarget || cfg.dominoTarget,
+          chessTimeControl: updated.gameConfig?.chessTimeControl || cfg.chessTimeControl,
+          koutchinaMode: updated.gameConfig?.koutchinaMode || cfg.koutchinaMode,
           roomCode: updated.code,
-          localPlayerIndex: me ? me.seatIndex : localSeatIndex,
+          localPlayerIndex: me ? me.seatIndex : cfg.localSeatIndex,
           isHost: updated.hostId === myId,
         });
       }
     });
     return () => unsub();
-  }, [
-    activeRoom?.code,
-    game.id,
-    ludoVariant,
-    dominoRuleset,
-    dominoTarget,
-    chessTimeControl,
-    koutchinaMode,
-    localSeatIndex,
-    onLaunch,
-  ]);
+  }, [activeRoom?.code, game.id]);
+
+  const formatRoomError = (err: string): string => {
+    if (err === 'Server Unavailable') {
+      return 'تعذر الاتصال بسيرفر اللعب الأونلاين. تأكد من الاتصال بالإنترنت أو إعدادات Firebase.';
+    }
+    return err;
+  };
 
   const handleCreateRoom = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -183,17 +221,38 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
     setCanSpectate(false);
     setRoomBusy(true);
     soundEngine.uiClick();
-    const profile = loadPlayerProfile();
-    const titleLabel = getEquippedTitleLabel(profile);
+    try {
+      const profile = loadPlayerProfile();
+      const titleLabel = getEquippedTitleLabel(profile);
 
-    if (isTournamentMode) {
-      const t = await createTournament({
+      if (isTournamentMode) {
+        const t = await createTournament({
+          gameId: game.id,
+          hostName: nickname.trim() || profile.nickname || 'Host',
+          avatar: profile.avatar,
+          size: tournamentSize,
+          password: usePassword ? roomPassword : '',
+          desiredCode: draftRoomCode,
+          gameConfig: {
+            ludoVariant,
+            dominoRuleset,
+            dominoTarget,
+            chessTimeControl,
+            koutchinaMode,
+          },
+        });
+        setActiveTournamentCode(t.code);
+        return;
+      }
+
+      const res = await createRoom({
         gameId: game.id,
         hostName: nickname.trim() || profile.nickname || 'Host',
-        avatar: profile.avatar,
-        size: tournamentSize,
         password: usePassword ? roomPassword : '',
+        maxPlayers,
         desiredCode: draftRoomCode,
+        avatar: profile.avatar,
+        titleLabel,
         gameConfig: {
           ludoVariant,
           dominoRuleset,
@@ -202,30 +261,14 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
           koutchinaMode,
         },
       });
+      setActiveRoom(res.room);
+      setLocalSeatIndex(0);
+    } catch (err) {
+      setRoomError(err instanceof Error ? err.message : 'تعذر إنشاء الغرفة الأونلاين.');
+      soundEngine.foulBuzz();
+    } finally {
       setRoomBusy(false);
-      setActiveTournamentCode(t.code);
-      return;
     }
-
-    const res = await createRoom({
-      gameId: game.id,
-      hostName: nickname.trim() || profile.nickname || 'Host',
-      password: usePassword ? roomPassword : '',
-      maxPlayers,
-      desiredCode: draftRoomCode,
-      avatar: profile.avatar,
-      titleLabel,
-      gameConfig: {
-        ludoVariant,
-        dominoRuleset,
-        dominoTarget,
-        chessTimeControl,
-        koutchinaMode,
-      },
-    });
-    setActiveRoom(res.room);
-    setLocalSeatIndex(0);
-    setRoomBusy(false);
   };
 
   const handleJoinRoom = async (e: React.FormEvent) => {
@@ -234,87 +277,102 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
     setCanSpectate(false);
     setRoomBusy(true);
     soundEngine.uiClick();
-    const profile = loadPlayerProfile();
-    const titleLabel = getEquippedTitleLabel(profile);
-    const cleanCode = joinCode.trim().toUpperCase();
+    try {
+      const profile = loadPlayerProfile();
+      const titleLabel = getEquippedTitleLabel(profile);
+      const cleanCode = extractRoomCodeInput(joinCode);
+      if (cleanCode && cleanCode !== joinCode) {
+        setJoinCode(cleanCode);
+      }
 
-    // Check if code belongs to a Tournament first
-    const maybeTournament = await peekTournament(cleanCode);
-    if (maybeTournament) {
-      const tRes = await joinTournament({
+      // Check if code belongs to a Tournament first
+      const maybeTournament = await peekTournament(cleanCode);
+      if (maybeTournament) {
+        const tRes = await joinTournament({
+          code: cleanCode,
+          playerName: nickname.trim() || profile.nickname || 'Guest',
+          avatar: profile.avatar,
+          password: joinPassword,
+          expectedGameId: game.id,
+        });
+        if (tRes.ok === false) {
+          setRoomError(formatRoomError(tRes.error));
+          soundEngine.foulBuzz();
+          return;
+        }
+        setActiveTournamentCode(tRes.tournament.code);
+        return;
+      }
+
+      const res = await joinRoom({
         code: cleanCode,
         playerName: nickname.trim() || profile.nickname || 'Guest',
-        avatar: profile.avatar,
         password: joinPassword,
         expectedGameId: game.id,
+        avatar: profile.avatar,
+        titleLabel,
       });
-      setRoomBusy(false);
-      if (tRes.ok === false) {
-        setRoomError(tRes.error);
+      if (res.ok === false) {
+        setRoomError(formatRoomError(res.error));
+        if (res.error === 'Room Already Full' || res.error === 'Match Already Started') {
+          setCanSpectate(true);
+        }
         soundEngine.foulBuzz();
         return;
       }
-      setActiveTournamentCode(tRes.tournament.code);
-      return;
-    }
-
-    const res = await joinRoom({
-      code: cleanCode,
-      playerName: nickname.trim() || profile.nickname || 'Guest',
-      password: joinPassword,
-      expectedGameId: game.id,
-      avatar: profile.avatar,
-      titleLabel,
-    });
-    setRoomBusy(false);
-    if (res.ok === false) {
-      setRoomError(res.error);
-      if (res.error === 'Room Already Full' || res.error === 'Match Already Started') {
-        setCanSpectate(true);
-      }
+      setActiveRoom(res.room);
+      setLocalSeatIndex(res.seatIndex);
+    } catch (err) {
+      setRoomError(err instanceof Error ? err.message : 'تعذر الانضمام إلى الغرفة.');
       soundEngine.foulBuzz();
-      return;
+    } finally {
+      setRoomBusy(false);
     }
-    setActiveRoom(res.room);
-    setLocalSeatIndex(res.seatIndex);
   };
 
   const handleSpectateRoom = async () => {
     setRoomBusy(true);
+    setRoomError('');
     soundEngine.uiClick();
-    const profile = loadPlayerProfile();
-    const res = await joinAsSpectator({
-      code: joinCode,
-      playerName: nickname.trim() || profile.nickname || 'Spectator',
-      password: joinPassword,
-      expectedGameId: game.id,
-    });
-    setRoomBusy(false);
-    if (res.ok === false) {
-      setRoomError(res.error);
+    try {
+      const profile = loadPlayerProfile();
+      const res = await joinAsSpectator({
+        code: extractRoomCodeInput(joinCode),
+        playerName: nickname.trim() || profile.nickname || 'Spectator',
+        password: joinPassword,
+        expectedGameId: game.id,
+      });
+      if (res.ok === false) {
+        setRoomError(formatRoomError(res.error));
+        soundEngine.foulBuzz();
+        return;
+      }
+      const playersArr = Object.values(res.room.players || {}).sort(
+        (a, b) => a.seatIndex - b.seatIndex
+      );
+      const names = playersArr.map((p) => p.name);
+      onLaunchRef.current({
+        gameId: res.room.gameId,
+        mode: 'online',
+        difficulty: 'medium',
+        playerCount: res.room.maxPlayers,
+        playerNames: names.length > 0 ? names : ['Player 1', 'Player 2'],
+        ludoVariant: res.room.gameConfig?.ludoVariant || ludoVariant,
+        dominoRuleset: res.room.gameConfig?.dominoRuleset || dominoRuleset,
+        dominoTarget: res.room.gameConfig?.dominoTarget || dominoTarget,
+        chessTimeControl: res.room.gameConfig?.chessTimeControl || chessTimeControl,
+        koutchinaMode: res.room.gameConfig?.koutchinaMode || koutchinaMode,
+        roomCode: res.room.code,
+        localPlayerIndex: 0,
+        isHost: false,
+        isSpectator: true,
+      });
+    } catch (err) {
+      setRoomError(err instanceof Error ? err.message : 'تعذر الدخول كمتفرج.');
       soundEngine.foulBuzz();
-      return;
+    } finally {
+      setRoomBusy(false);
     }
-    const playersArr = Object.values(res.room.players || {}).sort(
-      (a, b) => a.seatIndex - b.seatIndex
-    );
-    const names = playersArr.map((p) => p.name);
-    onLaunch({
-      gameId: res.room.gameId,
-      mode: 'online',
-      difficulty: 'medium',
-      playerCount: res.room.maxPlayers,
-      playerNames: names.length > 0 ? names : ['Player 1', 'Player 2'],
-      ludoVariant: res.room.gameConfig?.ludoVariant || ludoVariant,
-      dominoRuleset: res.room.gameConfig?.dominoRuleset || dominoRuleset,
-      dominoTarget: res.room.gameConfig?.dominoTarget || dominoTarget,
-      chessTimeControl: res.room.gameConfig?.chessTimeControl || chessTimeControl,
-      koutchinaMode: res.room.gameConfig?.koutchinaMode || koutchinaMode,
-      roomCode: res.room.code,
-      localPlayerIndex: 0,
-      isHost: false,
-      isSpectator: true,
-    });
   };
 
   const getInviteDetails = (code: string) => {
@@ -364,15 +422,21 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
   const handleHostStartMatch = async () => {
     if (!activeRoom) return;
     soundEngine.uiClick();
-    await updateRoomState(activeRoom.code, {
-      status: 'playing',
-      turnStartedAt: Date.now(),
-      lastAction: 'Match started',
-    });
+    setRoomError('');
+    try {
+      await updateRoomState(activeRoom.code, {
+        status: 'playing',
+        turnStartedAt: Date.now(),
+        lastAction: 'Match started',
+      });
+    } catch {
+      setRoomError('تعذر بدء المباراة، تحقق من الاتصال وحاول مجدداً.');
+    }
   };
 
   const firebaseActive = isFirebaseConnected();
   const firebaseConfigured = isFirebaseConfigured();
+  const realtimeOnline = firebaseActive || serverActive;
   const roomPlayers = activeRoom
     ? Object.values(activeRoom.players || {}).sort((a, b) => a.seatIndex - b.seatIndex)
     : [];
@@ -385,13 +449,17 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
         <div className="flex items-center gap-2 min-w-0">
           <span
             className={`w-2 h-2 rounded-full shrink-0 ${
-              firebaseActive
+              realtimeOnline
                 ? 'bg-emerald-400 shadow-[0_0_8px_#34D399]'
-                : 'bg-amber-400 shadow-[0_0_8px_#FBBF24]'
+                : 'bg-rose-400 shadow-[0_0_8px_#FB7185]'
             }`}
           />
-          <span className="text-slate-300 truncate">
-            {firebaseActive ? 'Firebase Cloud RTDB' : 'Local BroadcastChannel'}
+          <span className="text-slate-200 truncate">
+            {firebaseActive
+              ? 'Firebase Cloud RTDB · أونلاين حقيقي'
+              : serverActive
+              ? 'Live Multiplayer Server · أونلاين حقيقي'
+              : 'غير متصل بسيرفر الأونلاين'}
           </span>
         </div>
         {!firebaseConfigured && (
@@ -722,6 +790,15 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                 </div>
               )}
 
+              {roomError && (
+                <p
+                  dir="rtl"
+                  className="text-xs font-semibold text-rose-300 bg-rose-500/15 border border-rose-500/35 rounded-xl px-3 py-2"
+                >
+                  {roomError}
+                </p>
+              )}
+
               <button
                 type="submit"
                 disabled={roomBusy}
@@ -760,8 +837,15 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                 <input
                   type="text"
                   value={joinCode}
-                  onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
-                  maxLength={6}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val.includes('://') || val.includes('room=') || val.includes('tournament=')) {
+                      setJoinCode(extractRoomCodeInput(val));
+                    } else {
+                      setJoinCode(val.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6));
+                    }
+                  }}
+                  maxLength={240}
                   placeholder="TR84K9"
                   className="w-full min-h-[44px] rounded-xl bg-slate-900/90 border border-slate-700/80 px-3.5 py-2 text-base text-slate-100 font-mono-tabular uppercase tracking-widest focus:outline-none focus:border-amber-400"
                 />
@@ -899,6 +983,15 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
             </div>
           </div>
 
+          {roomError && (
+            <p
+              dir="rtl"
+              className="text-xs font-semibold text-rose-300 bg-rose-500/15 border border-rose-500/35 rounded-xl px-3 py-2"
+            >
+              {roomError}
+            </p>
+          )}
+
           {isHost ? (
             <button
               type="button"
@@ -922,7 +1015,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
           <FloatingVoiceControls
             roomCode={activeRoom.code}
             playerName={nickname.trim() || 'Player'}
-            zClassName={embedded ? 'z-40' : 'z-[55]'}
+            zClassName="z-[60]"
           />
         </div>
       )}

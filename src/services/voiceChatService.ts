@@ -10,11 +10,19 @@ import {
   Unsubscribe,
 } from 'firebase/database';
 import {
+  ensureRealtimeBackendConnected,
   getFirebaseDb,
   getOrCreatePlayerId,
   isFirebaseConnected,
+  isRealtimeBackendConnected,
   VoicePeerState,
 } from './roomService';
+import {
+  isServerBackendConnected,
+  serverApiJson,
+  subscribeServerVoicePair,
+  subscribeServerVoicePeers,
+} from './serverRealtimeClient';
 
 const ICE_SERVERS: RTCConfiguration = {
   iceServers: [
@@ -123,9 +131,17 @@ export class VoiceChatEngine {
     this.myId = getOrCreatePlayerId();
     this.joinedAt = Date.now();
 
-    if (this.roomCode && isFirebaseConnected()) {
-      void this.writeMyPeerPresence(false, false);
-      this.subscribePeers();
+    if (this.roomCode) {
+      if (isRealtimeBackendConnected()) {
+        void this.writeMyPeerPresence(false, false);
+        this.subscribePeers();
+      } else {
+        void ensureRealtimeBackendConnected().then((backend) => {
+          if (this.destroyed || backend === 'none') return;
+          void this.writeMyPeerPresence(this.micActive, this.localSpeaking);
+          this.subscribePeers();
+        });
+      }
     }
   }
 
@@ -133,7 +149,7 @@ export class VoiceChatEngine {
     const clean = name.trim() || 'Player';
     if (clean === this.playerName) return;
     this.playerName = clean;
-    if (!this.destroyed && this.roomCode && isFirebaseConnected()) {
+    if (!this.destroyed && this.roomCode && isRealtimeBackendConnected()) {
       void this.writeMyPeerPresence(this.micActive, this.localSpeaking);
     }
   }
@@ -237,9 +253,10 @@ export class VoiceChatEngine {
       return true;
     }
 
-    if (!isFirebaseConnected() || !getFirebaseDb()) {
+    const backend = await ensureRealtimeBackendConnected();
+    if (backend === 'none') {
       this.micActive = false;
-      this.error = 'يلزم الاتصال بالإنترنت لتشغيل الصوت';
+      this.error = 'يلزم الاتصال بسيرفر الغرفة لتشغيل الصوت';
       this.emitSnapshot();
       return false;
     }
@@ -311,12 +328,7 @@ export class VoiceChatEngine {
   }
 
   private async writeMyPeerPresence(isMicOn: boolean, speaking: boolean): Promise<void> {
-    if (this.destroyed || !this.roomCode || !isFirebaseConnected()) return;
-    const db = getFirebaseDb();
-    if (!db) return;
-
-    const peerRef = ref(db, `rooms/${this.roomCode}/voicePeers/${this.myId}`);
-    onDisconnect(peerRef).remove().catch(() => {});
+    if (this.destroyed || !this.roomCode) return;
 
     const payload: VoicePeerDbRecord = {
       id: this.myId,
@@ -327,17 +339,29 @@ export class VoiceChatEngine {
       speaking,
       updatedAt: Date.now(),
     };
-    await set(peerRef, payload).catch(() => {});
+
+    if (isFirebaseConnected()) {
+      const db = getFirebaseDb();
+      if (!db) return;
+      const peerRef = ref(db, `rooms/${this.roomCode}/voicePeers/${this.myId}`);
+      onDisconnect(peerRef).remove().catch(() => {});
+      await set(peerRef, payload).catch(() => {});
+      return;
+    }
+
+    if (isServerBackendConnected()) {
+      await serverApiJson(`/api/rooms/${this.roomCode}/voice/peers/${this.myId}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }).catch(() => {});
+    }
   }
 
   private subscribePeers(): void {
-    const db = getFirebaseDb();
-    if (!db || !this.roomCode) return;
+    if (!this.roomCode) return;
 
-    const peersRef = ref(db, `rooms/${this.roomCode}/voicePeers`);
-    const unsub: Unsubscribe = onValue(peersRef, (snap: DataSnapshot) => {
+    const applyRawPeers = (raw: Record<string, VoicePeerDbRecord>) => {
       if (this.destroyed) return;
-      const raw = (snap.exists() ? snap.val() : {}) as Record<string, VoicePeerDbRecord>;
       const normalized: Record<string, VoicePeerState> = {};
       for (const [id, peer] of Object.entries(raw)) {
         if (!peer) continue;
@@ -352,12 +376,29 @@ export class VoiceChatEngine {
       this.latestPeers = normalized;
       this.syncPeerMesh(normalized);
       this.emitSnapshot();
-    });
-
-    this.detachPeersListener = () => {
-      off(peersRef);
-      unsub();
     };
+
+    if (isFirebaseConnected()) {
+      const db = getFirebaseDb();
+      if (!db) return;
+      const peersRef = ref(db, `rooms/${this.roomCode}/voicePeers`);
+      const unsub: Unsubscribe = onValue(peersRef, (snap: DataSnapshot) => {
+        applyRawPeers((snap.exists() ? snap.val() : {}) as Record<string, VoicePeerDbRecord>);
+      });
+      this.detachPeersListener = () => {
+        off(peersRef);
+        unsub();
+      };
+      return;
+    }
+
+    if (isServerBackendConnected()) {
+      this.detachPeersListener = subscribeServerVoicePeers(
+        this.roomCode,
+        this.myId,
+        (peers) => applyRawPeers(peers as Record<string, VoicePeerDbRecord>)
+      );
+    }
   }
 
   private async attachLocalTrackToAllPeers(track: MediaStreamTrack): Promise<void> {
@@ -408,8 +449,9 @@ export class VoiceChatEngine {
 
   private setupPeerPair(peerId: string): void {
     if (typeof RTCPeerConnection === 'undefined' || this.destroyed) return;
-    const db = getFirebaseDb();
-    if (!db) return;
+    const useFirebase = isFirebaseConnected() && Boolean(getFirebaseDb());
+    const useServer = !useFirebase && isServerBackendConnected();
+    if (!useFirebase && !useServer) return;
 
     const role = resolveVoicePairRole(this.myId, peerId);
     const entry: PeerConnectionEntry = {
@@ -432,16 +474,28 @@ export class VoiceChatEngine {
 
     this.peerEntries.set(peerId, entry);
 
-    const signalRef = ref(db, `rooms/${this.roomCode}/voiceSignals/${role.pairKey}`);
-    const unsub = onValue(signalRef, (snap) => {
-      if (this.destroyed || !this.peerEntries.has(peerId)) return;
-      const val = (snap.exists() ? snap.val() : null) as VoiceSignalNode | null;
-      void this.handleSignalingSnapshot(entry, val);
-    });
-    entry.detachSignalListener = () => {
-      off(signalRef);
-      unsub();
-    };
+    if (useFirebase) {
+      const db = getFirebaseDb()!;
+      const signalRef = ref(db, `rooms/${this.roomCode}/voiceSignals/${role.pairKey}`);
+      const unsub = onValue(signalRef, (snap) => {
+        if (this.destroyed || !this.peerEntries.has(peerId)) return;
+        const val = (snap.exists() ? snap.val() : null) as VoiceSignalNode | null;
+        void this.handleSignalingSnapshot(entry, val);
+      });
+      entry.detachSignalListener = () => {
+        off(signalRef);
+        unsub();
+      };
+    } else {
+      entry.detachSignalListener = subscribeServerVoicePair(
+        this.roomCode,
+        role.pairKey,
+        (val) => {
+          if (this.destroyed || !this.peerEntries.has(peerId)) return;
+          void this.handleSignalingSnapshot(entry, (val as VoiceSignalNode) || null);
+        }
+      );
+    }
 
     if (entry.isCaller) {
       void this.startCallerOffer(entry, false);
@@ -467,13 +521,20 @@ export class VoiceChatEngine {
 
     pc.onicecandidate = (ev) => {
       if (!ev.candidate || this.destroyed) return;
+      const candJson = ev.candidate.toJSON();
       const db = getFirebaseDb();
-      if (!db) return;
-      const candBucketRef = ref(
-        db,
-        `rooms/${this.roomCode}/voiceSignals/${entry.pairKey}/candidates/${this.myId}`
-      );
-      void push(candBucketRef, ev.candidate.toJSON()).catch(() => {});
+      if (isFirebaseConnected() && db) {
+        const candBucketRef = ref(
+          db,
+          `rooms/${this.roomCode}/voiceSignals/${entry.pairKey}/candidates/${this.myId}`
+        );
+        void push(candBucketRef, candJson).catch(() => {});
+      } else if (isServerBackendConnected()) {
+        void serverApiJson(
+          `/api/rooms/${this.roomCode}/voice/signals/${entry.pairKey}/candidates/${this.myId}`,
+          { method: 'POST', body: JSON.stringify(candJson) }
+        ).catch(() => {});
+      }
     };
 
     pc.ontrack = (ev) => {
@@ -527,8 +588,9 @@ export class VoiceChatEngine {
     iceRestart: boolean
   ): Promise<void> {
     if (this.destroyed || typeof RTCPeerConnection === 'undefined') return;
-    const db = getFirebaseDb();
-    if (!db) return;
+    const useFirebase = isFirebaseConnected() && Boolean(getFirebaseDb());
+    const useServer = !useFirebase && isServerBackendConnected();
+    if (!useFirebase && !useServer) return;
 
     try {
       const ts = Date.now();
@@ -561,15 +623,25 @@ export class VoiceChatEngine {
       await pc.setLocalDescription(offer);
       if (!offer.sdp || this.destroyed) return;
 
-      const pairRef = ref(db, `rooms/${this.roomCode}/voiceSignals/${entry.pairKey}`);
-      onDisconnect(pairRef).remove().catch(() => {});
-      await set(pairRef, {
+      const offerBody = {
         offer: {
           sdp: offer.sdp,
           from: this.myId,
           ts,
         },
-      }).catch(() => {});
+      };
+
+      if (useFirebase) {
+        const db = getFirebaseDb()!;
+        const pairRef = ref(db, `rooms/${this.roomCode}/voiceSignals/${entry.pairKey}`);
+        onDisconnect(pairRef).remove().catch(() => {});
+        await set(pairRef, offerBody).catch(() => {});
+      } else {
+        await serverApiJson(`/api/rooms/${this.roomCode}/voice/signals/${entry.pairKey}`, {
+          method: 'PUT',
+          body: JSON.stringify(offerBody),
+        }).catch(() => {});
+      }
     } catch {
       // transient SDP failure; peer reconnect will recover
     }
@@ -580,8 +652,9 @@ export class VoiceChatEngine {
     data: VoiceSignalNode | null
   ): Promise<void> {
     if (!data || this.destroyed) return;
-    const db = getFirebaseDb();
-    if (!db) return;
+    const useFirebase = isFirebaseConnected() && Boolean(getFirebaseDb());
+    const useServer = !useFirebase && isServerBackendConnected();
+    if (!useFirebase && !useServer) return;
 
     try {
       if (entry.isCaller) {
@@ -633,16 +706,29 @@ export class VoiceChatEngine {
           await pc.setLocalDescription(answer);
           if (!answer.sdp || this.destroyed) return;
 
-          const pairRef = ref(db, `rooms/${this.roomCode}/voiceSignals/${entry.pairKey}`);
-          onDisconnect(pairRef).remove().catch(() => {});
-          await set(
-            ref(db, `rooms/${this.roomCode}/voiceSignals/${entry.pairKey}/answer`),
-            {
-              sdp: answer.sdp,
-              from: this.myId,
-              ts: data.offer.ts,
-            }
-          ).catch(() => {});
+          const answerPayload = {
+            sdp: answer.sdp,
+            from: this.myId,
+            ts: data.offer.ts,
+          };
+
+          if (useFirebase) {
+            const db = getFirebaseDb()!;
+            const pairRef = ref(db, `rooms/${this.roomCode}/voiceSignals/${entry.pairKey}`);
+            onDisconnect(pairRef).remove().catch(() => {});
+            await set(
+              ref(db, `rooms/${this.roomCode}/voiceSignals/${entry.pairKey}/answer`),
+              answerPayload
+            ).catch(() => {});
+          } else {
+            await serverApiJson(
+              `/api/rooms/${this.roomCode}/voice/signals/${entry.pairKey}/answer`,
+              {
+                method: 'PUT',
+                body: JSON.stringify(answerPayload),
+              }
+            ).catch(() => {});
+          }
 
           await this.flushPendingCandidates(entry);
         }
@@ -788,19 +874,32 @@ export class VoiceChatEngine {
     entry.remoteStream = null;
     entry.remoteSpeaking = false;
 
-    if (clearSignals) {
+    if (clearSignals && this.roomCode) {
       const db = getFirebaseDb();
-      if (db && this.roomCode) {
+      if (isFirebaseConnected() && db) {
         void set(ref(db, `rooms/${this.roomCode}/voiceSignals/${entry.pairKey}`), null).catch(
           () => {}
         );
+      } else if (isServerBackendConnected()) {
+        void serverApiJson(`/api/rooms/${this.roomCode}/voice/signals/${entry.pairKey}`, {
+          method: 'DELETE',
+        }).catch(() => {});
       }
     }
   }
 
   private async cleanupFirebasePresenceAndSignals(): Promise<void> {
+    if (!this.roomCode) return;
+
+    if (isServerBackendConnected() && !isFirebaseConnected()) {
+      await serverApiJson(`/api/rooms/${this.roomCode}/voice/peers/${this.myId}`, {
+        method: 'DELETE',
+      }).catch(() => {});
+      return;
+    }
+
     const db = getFirebaseDb();
-    if (!db || !this.roomCode || !isFirebaseConnected()) return;
+    if (!db || !isFirebaseConnected()) return;
 
     await set(ref(db, `rooms/${this.roomCode}/voicePeers/${this.myId}`), null).catch(() => {});
 

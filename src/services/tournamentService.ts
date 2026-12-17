@@ -10,12 +10,19 @@ import {
   TournamentSize,
 } from '../types/game';
 import {
+  ensureRealtimeBackendConnected,
+  extractRoomCodeInput,
   generateRoomCode,
   getFirebaseDb,
   getOrCreatePlayerId,
   hashRoomPassword,
   isFirebaseConnected,
 } from './roomService';
+import {
+  isServerBackendConnected,
+  serverApiJson,
+  subscribeServerTournament,
+} from './serverRealtimeClient';
 
 const LOCAL_TOURNAMENTS_KEY = 'majlis_local_tournaments_v1';
 
@@ -242,10 +249,35 @@ export async function createTournament(params: {
   gameConfig: Partial<GameLaunchConfig>;
   desiredCode?: string;
 }): Promise<TournamentData> {
+  const backend = await ensureRealtimeBackendConnected();
+  if (backend === 'none') {
+    throw new Error('تعذر الاتصال بسيرفر البطولات الأونلاين.');
+  }
+
   const code = (params.desiredCode?.trim().toUpperCase() || generateRoomCode()).slice(0, 6);
   const hostId = getOrCreatePlayerId();
   const now = Date.now();
   const cleanPwd = params.password?.trim() || '';
+
+  if (backend === 'server') {
+    const { data } = await serverApiJson<{ tournament: TournamentData }>('/api/tournaments', {
+      method: 'POST',
+      body: JSON.stringify({
+        gameId: params.gameId,
+        hostId,
+        hostName: params.hostName.trim() || 'Player 1',
+        avatar: params.avatar,
+        size: params.size,
+        password: cleanPwd,
+        gameConfig: params.gameConfig,
+        desiredCode: code,
+      }),
+    });
+    if (!data?.tournament) {
+      throw new Error('فشل إنشاء البطولة على السيرفر.');
+    }
+    return data.tournament;
+  }
 
   const hostParticipant: TournamentParticipant = {
     id: hostId,
@@ -286,26 +318,34 @@ export async function createTournament(params: {
     }
   }
 
-  const all = readLocalTournaments();
-  all[code] = tournament;
-  writeLocalTournaments(all);
-  notifyLocalTournament(code, tournament);
-  return tournament;
+  throw new Error('تعذر الاتصال بسيرفر البطولات.');
 }
 
 export async function peekTournament(code: string): Promise<TournamentData | null> {
-  const cleanCode = code.trim().toUpperCase();
+  const cleanCode = extractRoomCodeInput(code);
   if (!cleanCode || cleanCode.length !== 6) return null;
 
-  if (isFirebaseConnected()) {
+  const backend = await ensureRealtimeBackendConnected();
+  if (backend === 'firebase') {
     const db = getFirebaseDb();
     if (db) {
       const snap = await get(ref(db, `tournaments/${cleanCode}`));
       return snap.exists() ? (snap.val() as TournamentData) : null;
     }
   }
+  if (backend === 'server') {
+    try {
+      const { status, data } = await serverApiJson<{ tournament?: TournamentData }>(
+        `/api/tournaments/${cleanCode}`
+      );
+      if (status === 200 && data.tournament) return data.tournament;
+      return null;
+    } catch {
+      return null;
+    }
+  }
 
-  return readLocalTournaments()[cleanCode] || null;
+  return null;
 }
 
 export async function joinTournament(params: {
@@ -323,10 +363,49 @@ export async function joinTournament(params: {
         | 'Incorrect Password'
         | 'Tournament Full'
         | 'Tournament Already Started'
-        | 'Game Mismatch';
+        | 'Game Mismatch'
+        | 'Server Unavailable';
     }
 > {
-  const cleanCode = params.code.trim().toUpperCase();
+  const cleanCode = extractRoomCodeInput(params.code);
+  if (!cleanCode || cleanCode.length !== 6) {
+    return { ok: false, error: 'Tournament Not Found' };
+  }
+
+  const backend = await ensureRealtimeBackendConnected();
+  if (backend === 'none') {
+    return { ok: false, error: 'Server Unavailable' };
+  }
+
+  const myId = getOrCreatePlayerId();
+  if (backend === 'server') {
+    const { data } = await serverApiJson<
+      | { ok: true; tournament: TournamentData }
+      | {
+          ok: false;
+          error:
+            | 'Tournament Not Found'
+            | 'Incorrect Password'
+            | 'Tournament Full'
+            | 'Tournament Already Started'
+            | 'Game Mismatch';
+        }
+    >(`/api/tournaments/${cleanCode}/join`, {
+      method: 'POST',
+      body: JSON.stringify({
+        playerId: myId,
+        playerName: params.playerName.trim() || 'Guest',
+        avatar: params.avatar,
+        password: params.password || '',
+        expectedGameId: params.expectedGameId,
+      }),
+    });
+    if (data && data.ok) {
+      return { ok: true, tournament: data.tournament };
+    }
+    return { ok: false, error: (data && 'error' in data && data.error) || 'Tournament Not Found' };
+  }
+
   const tournament = await peekTournament(cleanCode);
   if (!tournament) return { ok: false, error: 'Tournament Not Found' };
 
@@ -339,7 +418,6 @@ export async function joinTournament(params: {
     }
   }
 
-  const myId = getOrCreatePlayerId();
   const existing = tournament.participants?.[myId];
   if (existing) {
     return { ok: true, tournament };
@@ -415,7 +493,16 @@ async function activateTournamentBracket(t: TournamentData): Promise<TournamentD
 }
 
 export async function startTournament(code: string): Promise<TournamentData | null> {
-  const t = await peekTournament(code);
+  const cleanCode = extractRoomCodeInput(code);
+  const backend = await ensureRealtimeBackendConnected();
+  if (backend === 'server') {
+    const { data } = await serverApiJson<{ tournament?: TournamentData }>(
+      `/api/tournaments/${cleanCode}/start`,
+      { method: 'POST', body: JSON.stringify({}) }
+    );
+    return data?.tournament || null;
+  }
+  const t = await peekTournament(cleanCode);
   if (!t) return null;
   if (Object.keys(t.participants || {}).length < 2) return t;
   return activateTournamentBracket(t);
@@ -426,7 +513,17 @@ export async function reportTournamentMatchWinner(params: {
   matchId: string;
   winnerId: string;
 }): Promise<TournamentData | null> {
-  const t = await peekTournament(params.tournamentCode);
+  const cleanCode = extractRoomCodeInput(params.tournamentCode);
+  const backend = await ensureRealtimeBackendConnected();
+  if (backend === 'server') {
+    const { data } = await serverApiJson<{ tournament?: TournamentData | null }>(
+      `/api/tournaments/${cleanCode}/matches/${params.matchId}/winner`,
+      { method: 'POST', body: JSON.stringify({ winnerId: params.winnerId }) }
+    );
+    return data?.tournament || null;
+  }
+
+  const t = await peekTournament(cleanCode);
   if (!t || !t.matches) return null;
   const match = t.matches[params.matchId];
   if (!match) return t;
@@ -484,7 +581,17 @@ export async function markTournamentMatchPlaying(
   tournamentCode: string,
   matchId: string
 ): Promise<void> {
-  const t = await peekTournament(tournamentCode);
+  const cleanCode = extractRoomCodeInput(tournamentCode);
+  const backend = await ensureRealtimeBackendConnected();
+  if (backend === 'server') {
+    await serverApiJson(`/api/tournaments/${cleanCode}/matches/${matchId}/playing`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }).catch(() => {});
+    return;
+  }
+
+  const t = await peekTournament(cleanCode);
   if (!t || !t.matches?.[matchId]) return;
   if (t.matches[matchId].status === 'playing' || t.matches[matchId].status === 'finished') return;
 
@@ -497,10 +604,6 @@ export async function markTournamentMatchPlaying(
       return;
     }
   }
-
-  t.matches[matchId].status = 'playing';
-  t.updatedAt = Date.now();
-  await persistTournament(t);
 }
 
 export function subscribeToTournament(
@@ -520,32 +623,19 @@ export function subscribeToTournament(
     }
   }
 
-  callback(readLocalTournaments()[cleanCode] || null);
+  if (isServerBackendConnected()) {
+    return subscribeServerTournament(cleanCode, callback);
+  }
 
-  const onMessage = (e: MessageEvent) => {
-    if (e.data?.type === 'TOURNAMENT_UPDATE' && e.data?.code === cleanCode) {
-      callback(e.data.tournament || null);
-    }
-  };
-  const onCustom = (e: Event) => {
-    const detail = (e as CustomEvent).detail;
-    if (detail?.code === cleanCode) {
-      callback(detail.tournament || null);
-    }
-  };
-  const onStorage = (e: StorageEvent) => {
-    if (e.key === LOCAL_TOURNAMENTS_KEY) {
-      callback(readLocalTournaments()[cleanCode] || null);
-    }
-  };
-
-  broadcastChannel?.addEventListener('message', onMessage);
-  window.addEventListener('majlis-tournament-update', onCustom);
-  window.addEventListener('storage', onStorage);
+  let disposed = false;
+  let unsubAsync: (() => void) | null = null;
+  void ensureRealtimeBackendConnected().then((backend) => {
+    if (disposed || backend !== 'server') return;
+    unsubAsync = subscribeServerTournament(cleanCode, callback);
+  });
 
   return () => {
-    broadcastChannel?.removeEventListener('message', onMessage);
-    window.removeEventListener('majlis-tournament-update', onCustom);
-    window.removeEventListener('storage', onStorage);
+    disposed = true;
+    unsubAsync?.();
   };
 }

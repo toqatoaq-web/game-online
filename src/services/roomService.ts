@@ -24,6 +24,16 @@ import {
   RoomSocialEvent,
   VoiceTauntId,
 } from '../types/game';
+import {
+  ensureServerBackendChecked,
+  isServerBackendConnected,
+  serverApiJson,
+  subscribeServerQuickMatch,
+  subscribeServerRoom,
+  subscribeServerSocial,
+  subscribeServerVoicePair,
+  subscribeServerVoicePeers,
+} from './serverRealtimeClient';
 
 export interface FirebaseUserConfig {
   apiKey: string;
@@ -350,8 +360,36 @@ export function isFirebaseConnected(): boolean {
   return initFirebaseFromSaved();
 }
 
+export function isRealtimeBackendConnected(): boolean {
+  return isFirebaseConnected() || isServerBackendConnected();
+}
+
+export async function ensureRealtimeBackendConnected(): Promise<'firebase' | 'server' | 'none'> {
+  if (isFirebaseConnected()) return 'firebase';
+  const serverOk = await ensureServerBackendChecked();
+  return serverOk ? 'server' : 'none';
+}
+
+export function extractRoomCodeInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    if (trimmed.includes('://') || trimmed.includes('room=') || trimmed.includes('tournament=')) {
+      const url = new URL(trimmed.startsWith('http') ? trimmed : `https://example.com/?${trimmed.replace(/^\?/, '')}`);
+      const param = url.searchParams.get('room') || url.searchParams.get('tournament');
+      if (param) {
+        return param.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6);
+      }
+    }
+  } catch {
+    // fallback to alphanumeric extraction
+  }
+  return trimmed.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6);
+}
+
 if (typeof window !== 'undefined') {
   initFirebaseFromSaved();
+  void ensureServerBackendChecked();
 }
 
 export function generateRoomCode(): string {
@@ -644,12 +682,38 @@ export interface CreateRoomParams {
 
 export async function createRoom(
   params: CreateRoomParams
-): Promise<{ room: RoomData; backend: 'firebase' | 'local' }> {
+): Promise<{ room: RoomData; backend: 'firebase' | 'server' | 'local' }> {
+  const backend = await ensureRealtimeBackendConnected();
+  if (backend === 'none') {
+    throw new Error('تعذر الاتصال بسيرفر اللعب الأونلاين. تأكد من الاتصال بالإنترنت أو إعدادات Firebase.');
+  }
+
   void cleanupExpiredRooms();
   const code = (params.desiredCode?.trim().toUpperCase() || generateRoomCode()).slice(0, 6);
   const hostId = getOrCreatePlayerId();
   const now = Date.now();
   const cleanPwd = params.password?.trim() || '';
+
+  if (backend === 'server') {
+    const { data } = await serverApiJson<{ room: RoomData }>('/api/rooms', {
+      method: 'POST',
+      body: JSON.stringify({
+        gameId: params.gameId,
+        hostId,
+        hostName: params.hostName.trim() || 'Player 1',
+        password: cleanPwd,
+        maxPlayers: params.maxPlayers,
+        gameConfig: params.gameConfig,
+        desiredCode: code,
+        avatar: params.avatar,
+        titleLabel: params.titleLabel,
+      }),
+    });
+    if (!data?.room) {
+      throw new Error('فشل إنشاء الغرفة على السيرفر.');
+    }
+    return { room: data.room, backend: 'server' };
+  }
 
   const hostPlayer: RoomPlayer = {
     id: hostId,
@@ -701,15 +765,10 @@ export async function createRoom(
 
   if (isFirebaseConnected() && firebaseDb) {
     await set(ref(firebaseDb, `rooms/${code}`), toRtdbPayload(room));
-    registerPresence(code, hostId);
     return { room, backend: 'firebase' };
   }
 
-  const rooms = readLocalRooms();
-  rooms[code] = room;
-  writeLocalRooms(rooms);
-  notifyLocalListeners(code, room);
-  return { room, backend: 'local' };
+  throw new Error('تعذر الاتصال بسيرفر اللعب الأونلاين.');
 }
 
 export type JoinRoomError =
@@ -717,20 +776,30 @@ export type JoinRoomError =
   | 'Incorrect Password'
   | 'Room Already Full'
   | 'Match Already Started'
-  | 'Game Mismatch';
+  | 'Game Mismatch'
+  | 'Server Unavailable';
 
 export async function peekRoom(code: string): Promise<RoomData | null> {
-  const cleanCode = code.trim().toUpperCase();
+  const cleanCode = extractRoomCodeInput(code);
   if (!cleanCode || cleanCode.length !== 6) return null;
 
-  if (isFirebaseConnected() && firebaseDb) {
+  const backend = await ensureRealtimeBackendConnected();
+  if (backend === 'firebase' && firebaseDb) {
     const snap = await get(ref(firebaseDb, `rooms/${cleanCode}`));
     if (!snap.exists()) return null;
     return normalizeRoomData(snap.val() as RawRtdbRoom, cleanCode);
   }
+  if (backend === 'server') {
+    try {
+      const { status, data } = await serverApiJson<{ room?: RoomData }>(`/api/rooms/${cleanCode}`);
+      if (status === 200 && data.room) return data.room;
+      return null;
+    } catch {
+      return null;
+    }
+  }
 
-  const rooms = readLocalRooms();
-  return rooms[cleanCode] || null;
+  return null;
 }
 
 export async function joinRoom(params: {
@@ -741,16 +810,43 @@ export async function joinRoom(params: {
   avatar?: string;
   titleLabel?: string;
 }): Promise<
-  | { ok: true; room: RoomData; seatIndex: number; backend: 'firebase' | 'local' }
+  | { ok: true; room: RoomData; seatIndex: number; backend: 'firebase' | 'server' | 'local' }
   | { ok: false; error: JoinRoomError }
 > {
-  const cleanCode = params.code.trim().toUpperCase();
+  const cleanCode = extractRoomCodeInput(params.code);
   if (!cleanCode || cleanCode.length !== 6) {
     return { ok: false, error: 'Room Not Found' };
   }
 
+  const backend = await ensureRealtimeBackendConnected();
+  if (backend === 'none') {
+    return { ok: false, error: 'Server Unavailable' };
+  }
+
   const playerId = getOrCreatePlayerId();
   const now = Date.now();
+
+  if (backend === 'server') {
+    const { data } = await serverApiJson<
+      | { ok: true; room: RoomData; seatIndex: number }
+      | { ok: false; error: JoinRoomError }
+    >(`/api/rooms/${cleanCode}/join`, {
+      method: 'POST',
+      body: JSON.stringify({
+        playerId,
+        playerName: params.playerName.trim() || 'Guest',
+        password: params.password || '',
+        expectedGameId: params.expectedGameId,
+        avatar: params.avatar,
+        titleLabel: params.titleLabel,
+      }),
+    });
+    if (data && data.ok) {
+      return { ok: true, room: data.room, seatIndex: data.seatIndex, backend: 'server' };
+    }
+    return { ok: false, error: (data && 'error' in data && data.error) || 'Room Not Found' };
+  }
+
   const useFirebase = isFirebaseConnected() && firebaseDb;
 
   let room: RoomData | null = null;
@@ -759,9 +855,6 @@ export async function joinRoom(params: {
     if (snap.exists()) {
       room = normalizeRoomData(snap.val() as RawRtdbRoom, cleanCode);
     }
-  } else {
-    const rooms = readLocalRooms();
-    room = rooms[cleanCode] || null;
   }
 
   if (!room) {
@@ -813,12 +906,6 @@ export async function joinRoom(params: {
       await update(ref(firebaseDb, `rooms/${cleanCode}`), {
         lastAction: room.lastAction,
       });
-      registerPresence(cleanCode, playerId);
-    } else {
-      const rooms = readLocalRooms();
-      rooms[cleanCode] = room;
-      writeLocalRooms(rooms);
-      notifyLocalListeners(cleanCode, room);
     }
 
     return {
@@ -878,22 +965,16 @@ export async function joinRoom(params: {
   room.lastAction = `${newPlayer.name} joined the table`;
 
   if (useFirebase && firebaseDb) {
-    await set(ref(firebaseDb, `rooms/${cleanCode}/players`), nextPlayers);
+    await update(ref(firebaseDb, `rooms/${cleanCode}/players`), { [playerId]: newPlayer });
     await update(ref(firebaseDb, `rooms/${cleanCode}/meta`), { updatedAt: now });
     await update(ref(firebaseDb, `rooms/${cleanCode}`), { lastAction: room.lastAction });
-    registerPresence(cleanCode, playerId);
-  } else {
-    const rooms = readLocalRooms();
-    rooms[cleanCode] = room;
-    writeLocalRooms(rooms);
-    notifyLocalListeners(cleanCode, room);
   }
 
   return {
     ok: true,
     room,
     seatIndex: nextSeat,
-    backend: useFirebase ? 'firebase' : 'local',
+    backend: 'firebase',
   };
 }
 
@@ -920,6 +1001,14 @@ export async function updateRoomState<TState>(
     if (Object.keys(rootUpdates).length > 0) {
       await update(ref(firebaseDb, `rooms/${cleanCode}`), rootUpdates);
     }
+    return;
+  }
+
+  if (isServerBackendConnected() || (await ensureServerBackendChecked())) {
+    await serverApiJson(`/api/rooms/${cleanCode}/state`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
     return;
   }
 
@@ -987,6 +1076,14 @@ export async function sendRoomReaction(
     return;
   }
 
+  if (isServerBackendConnected() || (await ensureServerBackendChecked())) {
+    await serverApiJson(`/api/rooms/${cleanCode}/reactions`, {
+      method: 'POST',
+      body: JSON.stringify({ senderName, emoji, ...(text ? { text } : {}) }),
+    });
+    return;
+  }
+
   const rooms = readLocalRooms();
   const current = rooms[cleanCode];
   if (!current) return;
@@ -1031,6 +1128,24 @@ export async function sendRoomSocialEvent(
     return ev;
   }
 
+  if (isServerBackendConnected() || (await ensureServerBackendChecked())) {
+    const { data } = await serverApiJson<{ event?: RoomSocialEvent }>(
+      `/api/rooms/${cleanCode}/social`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          senderId,
+          senderName: ev.senderName,
+          type: params.type,
+          ...(ev.text ? { text: ev.text } : {}),
+          ...(ev.emoji ? { emoji: ev.emoji } : {}),
+          ...(ev.tauntId ? { tauntId: ev.tauntId } : {}),
+        }),
+      }
+    );
+    return data?.event || ev;
+  }
+
   const rooms = readLocalRooms();
   const current = rooms[cleanCode];
   if (!current) return ev;
@@ -1062,6 +1177,10 @@ export function subscribeToSocialEvents(
       );
     });
     return () => unsub();
+  }
+
+  if (isServerBackendConnected()) {
+    return subscribeServerSocial(cleanCode, callback);
   }
 
   const emitFromStore = () => {
@@ -1111,6 +1230,14 @@ export async function toggleRematchVote(code: string, wantsRematch: boolean): Pr
     return;
   }
 
+  if (isServerBackendConnected() || (await ensureServerBackendChecked())) {
+    await serverApiJson(`/api/rooms/${cleanCode}/rematch-vote`, {
+      method: 'POST',
+      body: JSON.stringify({ playerId, wantsRematch }),
+    });
+    return;
+  }
+
   const rooms = readLocalRooms();
   const current = rooms[cleanCode];
   if (!current || !current.players[playerId]) return;
@@ -1153,6 +1280,14 @@ export async function resetRoomForRematch(code: string): Promise<void> {
       gameState: null,
       turnTimestamp: now,
       lastAction: `Rematch #${nextRematchCount} started`,
+    });
+    return;
+  }
+
+  if (isServerBackendConnected() || (await ensureServerBackendChecked())) {
+    await serverApiJson(`/api/rooms/${cleanCode}/rematch-reset`, {
+      method: 'POST',
+      body: JSON.stringify({}),
     });
     return;
   }
@@ -1215,6 +1350,14 @@ export async function touchHeartbeat(code: string): Promise<number> {
     return Math.max(12, Math.round(performance.now() - t0));
   }
 
+  if (isServerBackendConnected()) {
+    await serverApiJson(`/api/rooms/${cleanCode}/heartbeat`, {
+      method: 'POST',
+      body: JSON.stringify({ playerId }),
+    }).catch(() => {});
+    return Math.max(8, Math.round(performance.now() - t0));
+  }
+
   const rooms = readLocalRooms();
   const current = rooms[cleanCode];
   if (current && current.players[playerId]) {
@@ -1236,9 +1379,9 @@ export function subscribeToRoom<TState = unknown>(
 ): () => void {
   const cleanCode = code.trim().toUpperCase();
   const playerId = getOrCreatePlayerId();
-  const cleanupPresence = registerPresence(cleanCode, playerId);
 
   if (isFirebaseConnected() && firebaseDb) {
+    const cleanupPresence = registerPresence(cleanCode, playerId);
     const roomRef = ref(firebaseDb, `rooms/${cleanCode}`);
     const unsub: Unsubscribe = onValue(roomRef, (snap) => {
       callback(
@@ -1253,36 +1396,23 @@ export function subscribeToRoom<TState = unknown>(
     };
   }
 
-  const rooms = readLocalRooms();
-  callback((rooms[cleanCode] as RoomData<TState>) || null);
+  if (isServerBackendConnected()) {
+    return subscribeServerRoom(cleanCode, playerId, (room) => {
+      callback((room as RoomData<TState>) || null);
+    });
+  }
 
-  const onMessage = (e: MessageEvent) => {
-    if (e.data?.type === 'ROOM_UPDATE' && e.data?.code === cleanCode) {
-      callback(normalizeRoomData<TState>(e.data.room, cleanCode));
-    }
-  };
-  const onCustom = (e: Event) => {
-    const detail = (e as CustomEvent).detail;
-    if (detail?.code === cleanCode) {
-      callback(normalizeRoomData<TState>(detail.room, cleanCode));
-    }
-  };
-  const onStorage = (e: StorageEvent) => {
-    if (e.key === LOCAL_ROOMS_KEY) {
-      const updated = readLocalRooms();
-      callback((updated[cleanCode] as RoomData<TState>) || null);
-    }
-  };
-
-  broadcastChannel?.addEventListener('message', onMessage);
-  window.addEventListener('majlis-room-update', onCustom);
-  window.addEventListener('storage', onStorage);
-
+  let disposed = false;
+  let unsubAsync: (() => void) | null = null;
+  void ensureServerBackendChecked().then((ok) => {
+    if (disposed || !ok) return;
+    unsubAsync = subscribeServerRoom(cleanCode, playerId, (room) => {
+      callback((room as RoomData<TState>) || null);
+    });
+  });
   return () => {
-    cleanupPresence();
-    broadcastChannel?.removeEventListener('message', onMessage);
-    window.removeEventListener('majlis-room-update', onCustom);
-    window.removeEventListener('storage', onStorage);
+    disposed = true;
+    unsubAsync?.();
   };
 }
 
@@ -1296,12 +1426,37 @@ export async function joinAsSpectator(params: {
   password?: string;
   expectedGameId?: GameId;
 }): Promise<
-  | { ok: true; room: RoomData; backend: 'firebase' | 'local' }
-  | { ok: false; error: 'Room Not Found' | 'Incorrect Password' | 'Game Mismatch' }
+  | { ok: true; room: RoomData; backend: 'firebase' | 'server' | 'local' }
+  | { ok: false; error: 'Room Not Found' | 'Incorrect Password' | 'Game Mismatch' | 'Server Unavailable' }
 > {
-  const cleanCode = params.code.trim().toUpperCase();
+  const cleanCode = extractRoomCodeInput(params.code);
   if (!cleanCode || cleanCode.length !== 6) {
     return { ok: false, error: 'Room Not Found' };
+  }
+
+  const backend = await ensureRealtimeBackendConnected();
+  if (backend === 'none') {
+    return { ok: false, error: 'Server Unavailable' };
+  }
+
+  const spectatorId = getOrCreatePlayerId();
+  if (backend === 'server') {
+    const { data } = await serverApiJson<
+      | { ok: true; room: RoomData }
+      | { ok: false; error: 'Room Not Found' | 'Incorrect Password' | 'Game Mismatch' }
+    >(`/api/rooms/${cleanCode}/spectate`, {
+      method: 'POST',
+      body: JSON.stringify({
+        playerId: spectatorId,
+        playerName: params.playerName.trim() || 'Spectator',
+        password: params.password || '',
+        expectedGameId: params.expectedGameId,
+      }),
+    });
+    if (data && data.ok) {
+      return { ok: true, room: data.room, backend: 'server' };
+    }
+    return { ok: false, error: (data && 'error' in data && data.error) || 'Room Not Found' };
   }
 
   const room = await peekRoom(cleanCode);
@@ -1316,7 +1471,6 @@ export async function joinAsSpectator(params: {
     }
   }
 
-  const spectatorId = getOrCreatePlayerId();
   const entry = {
     id: spectatorId,
     name: params.playerName.trim() || 'Spectator',
@@ -1330,14 +1484,7 @@ export async function joinAsSpectator(params: {
     return { ok: true, room, backend: 'firebase' };
   }
 
-  const rooms = readLocalRooms();
-  const current = rooms[cleanCode];
-  if (current) {
-    current.spectators = { ...(current.spectators || {}), [spectatorId]: entry };
-    writeLocalRooms(rooms);
-    notifyLocalListeners(cleanCode, current);
-  }
-  return { ok: true, room, backend: 'local' };
+  return { ok: false, error: 'Server Unavailable' };
 }
 
 // ============================================================================
@@ -1381,6 +1528,10 @@ export async function cancelQuickMatch(gameId: GameId): Promise<void> {
     await set(ref(firebaseDb, `matchmaking/${gameId}/${myId}`), null).catch(() => {});
     return;
   }
+  if (isServerBackendConnected()) {
+    await serverApiJson(`/api/matchmaking/${gameId}/${myId}`, { method: 'DELETE' }).catch(() => {});
+    return;
+  }
   const q = readLocalQueue();
   if (q[gameId]?.[myId]) {
     delete q[gameId][myId];
@@ -1413,6 +1564,48 @@ export async function findOrWaitQuickMatch(params: {
     }
     void cancelQuickMatch(params.gameId);
   };
+
+  const backend = await ensureRealtimeBackendConnected();
+  if (backend === 'none') {
+    throw new Error('تعذر الاتصال بسيرفر اللعب الأونلاين.');
+  }
+
+  if (backend === 'server') {
+    const unsubMatch = subscribeServerQuickMatch(params.gameId, myId, (info) => {
+      if (settled) return;
+      settled = true;
+      unsubMatch();
+      params.onMatched(info);
+    });
+    cleanups.push(unsubMatch);
+
+    const { data } = await serverApiJson<{
+      matched?: boolean;
+      room?: RoomData;
+      seatIndex?: number;
+      isHost?: boolean;
+    }>(`/api/matchmaking/${params.gameId}/find`, {
+      method: 'POST',
+      body: JSON.stringify({
+        playerId: myId,
+        playerName: params.playerName.trim() || 'Player',
+        avatar: params.avatar,
+        titleLabel: params.titleLabel,
+        gameConfig: params.gameConfig,
+      }),
+    });
+
+    if (data?.matched && data.room && !settled) {
+      settled = true;
+      unsubMatch();
+      params.onMatched({
+        room: data.room,
+        seatIndex: data.seatIndex ?? 1,
+        isHost: Boolean(data.isHost),
+      });
+    }
+    return cleanup;
+  }
 
   if (isFirebaseConnected() && firebaseDb) {
     const db = firebaseDb;
@@ -1656,6 +1849,14 @@ export async function setVoicePeerState(
     const peerRef = ref(firebaseDb, `rooms/${cleanCode}/voicePeers/${myId}`);
     onDisconnect(peerRef).remove().catch(() => {});
     await set(peerRef, payload).catch(() => {});
+    return;
+  }
+
+  if (isServerBackendConnected() || (await ensureServerBackendChecked())) {
+    await serverApiJson(`/api/rooms/${cleanCode}/voice/peers/${myId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }).catch(() => {});
   }
 }
 
@@ -1685,6 +1886,13 @@ export async function removeVoicePeerState(roomCode: string): Promise<void> {
     } catch {
       // ignore cleanup failures
     }
+    return;
+  }
+
+  if (isServerBackendConnected()) {
+    await serverApiJson(`/api/rooms/${cleanCode}/voice/peers/${myId}`, {
+      method: 'DELETE',
+    }).catch(() => {});
   }
 }
 
@@ -1693,15 +1901,52 @@ export function subscribeToVoicePeers(
   cb: (peers: Record<string, VoicePeerState>) => void
 ): () => void {
   const cleanCode = roomCode.trim().toUpperCase();
-  if (!isFirebaseConnected() || !firebaseDb) {
-    cb({});
-    return () => {};
+  if (isFirebaseConnected() && firebaseDb) {
+    const peersRef = ref(firebaseDb, `rooms/${cleanCode}/voicePeers`);
+    const unsub = onValue(peersRef, (snap) => {
+      cb((snap.exists() ? snap.val() : {}) as Record<string, VoicePeerState>);
+    });
+    return () => unsub();
   }
-  const peersRef = ref(firebaseDb, `rooms/${cleanCode}/voicePeers`);
-  const unsub = onValue(peersRef, (snap) => {
-    cb((snap.exists() ? snap.val() : {}) as Record<string, VoicePeerState>);
+  if (isServerBackendConnected()) {
+    return subscribeServerVoicePeers(cleanCode, '', (peers) => {
+      const normalized: Record<string, VoicePeerState> = {};
+      for (const [id, p] of Object.entries(peers)) {
+        if (!p) continue;
+        normalized[id] = {
+          id: p.id || id,
+          name: p.name || 'Player',
+          micActive: Boolean(p.isMicOn ?? p.micActive),
+          speaking: Boolean(p.speaking),
+          updatedAt: Number(p.updatedAt) || Date.now(),
+        };
+      }
+      cb(normalized);
+    });
+  }
+  let disposed = false;
+  let unsubAsync: (() => void) | null = null;
+  void ensureServerBackendChecked().then((ok) => {
+    if (disposed || !ok) return;
+    unsubAsync = subscribeServerVoicePeers(cleanCode, '', (peers) => {
+      const normalized: Record<string, VoicePeerState> = {};
+      for (const [id, p] of Object.entries(peers)) {
+        if (!p) continue;
+        normalized[id] = {
+          id: p.id || id,
+          name: p.name || 'Player',
+          micActive: Boolean(p.isMicOn ?? p.micActive),
+          speaking: Boolean(p.speaking),
+          updatedAt: Number(p.updatedAt) || Date.now(),
+        };
+      }
+      cb(normalized);
+    });
   });
-  return () => unsub();
+  return () => {
+    disposed = true;
+    unsubAsync?.();
+  };
 }
 
 export async function initVoicePairAsCallerOffer(
@@ -1710,10 +1955,20 @@ export async function initVoicePairAsCallerOffer(
   offer: VoiceSdpPayload
 ): Promise<void> {
   const cleanCode = roomCode.trim().toUpperCase();
-  if (!isFirebaseConnected() || !firebaseDb) return;
-  const pairRef = ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}`);
-  onDisconnect(pairRef).remove().catch(() => {});
-  await set(pairRef, { offer }).catch(() => {});
+  if (isFirebaseConnected() && firebaseDb) {
+    const pairRef = ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}`);
+    onDisconnect(pairRef).remove().catch(() => {});
+    await set(pairRef, { offer }).catch(() => {});
+    return;
+  }
+  if (isServerBackendConnected()) {
+    await serverApiJson(`/api/rooms/${cleanCode}/voice/signals/${pairKey}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        offer: { sdp: offer.sdp, from: offer.fromId, ts: offer.updatedAt },
+      }),
+    }).catch(() => {});
+  }
 }
 
 export async function setVoicePairAnswer(
@@ -1722,12 +1977,20 @@ export async function setVoicePairAnswer(
   answer: VoiceSdpPayload
 ): Promise<void> {
   const cleanCode = roomCode.trim().toUpperCase();
-  if (!isFirebaseConnected() || !firebaseDb) return;
-  const pairRef = ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}`);
-  onDisconnect(pairRef).remove().catch(() => {});
-  await set(ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}/answer`), answer).catch(
-    () => {}
-  );
+  if (isFirebaseConnected() && firebaseDb) {
+    const pairRef = ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}`);
+    onDisconnect(pairRef).remove().catch(() => {});
+    await set(ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}/answer`), answer).catch(
+      () => {}
+    );
+    return;
+  }
+  if (isServerBackendConnected()) {
+    await serverApiJson(`/api/rooms/${cleanCode}/voice/signals/${pairKey}/answer`, {
+      method: 'PUT',
+      body: JSON.stringify({ sdp: answer.sdp, from: answer.fromId, ts: answer.updatedAt }),
+    }).catch(() => {});
+  }
 }
 
 export async function addVoicePairCandidate(
@@ -1737,12 +2000,20 @@ export async function addVoicePairCandidate(
   candidate: RTCIceCandidateInit
 ): Promise<void> {
   const cleanCode = roomCode.trim().toUpperCase();
-  if (!isFirebaseConnected() || !firebaseDb) return;
-  const bucketRef = ref(
-    firebaseDb,
-    `rooms/${cleanCode}/voiceSignaling/${pairKey}/candidates_${fromId}`
-  );
-  await push(bucketRef, candidate).catch(() => {});
+  if (isFirebaseConnected() && firebaseDb) {
+    const bucketRef = ref(
+      firebaseDb,
+      `rooms/${cleanCode}/voiceSignaling/${pairKey}/candidates_${fromId}`
+    );
+    await push(bucketRef, candidate).catch(() => {});
+    return;
+  }
+  if (isServerBackendConnected()) {
+    await serverApiJson(`/api/rooms/${cleanCode}/voice/signals/${pairKey}/candidates/${fromId}`, {
+      method: 'POST',
+      body: JSON.stringify(candidate),
+    }).catch(() => {});
+  }
 }
 
 export async function clearVoicePairSignaling(
@@ -1750,8 +2021,15 @@ export async function clearVoicePairSignaling(
   pairKey: string
 ): Promise<void> {
   const cleanCode = roomCode.trim().toUpperCase();
-  if (!isFirebaseConnected() || !firebaseDb) return;
-  await set(ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}`), null).catch(() => {});
+  if (isFirebaseConnected() && firebaseDb) {
+    await set(ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}`), null).catch(() => {});
+    return;
+  }
+  if (isServerBackendConnected()) {
+    await serverApiJson(`/api/rooms/${cleanCode}/voice/signals/${pairKey}`, {
+      method: 'DELETE',
+    }).catch(() => {});
+  }
 }
 
 export function subscribeToVoicePairSignaling(
@@ -1760,15 +2038,20 @@ export function subscribeToVoicePairSignaling(
   cb: (data: VoicePairSignalingData | null) => void
 ): () => void {
   const cleanCode = roomCode.trim().toUpperCase();
-  if (!isFirebaseConnected() || !firebaseDb) {
-    cb(null);
-    return () => {};
+  if (isFirebaseConnected() && firebaseDb) {
+    const pairRef = ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}`);
+    const unsub = onValue(pairRef, (snap) => {
+      cb(snap.exists() ? (snap.val() as VoicePairSignalingData) : null);
+    });
+    return () => unsub();
   }
-  const pairRef = ref(firebaseDb, `rooms/${cleanCode}/voiceSignaling/${pairKey}`);
-  const unsub = onValue(pairRef, (snap) => {
-    cb(snap.exists() ? (snap.val() as VoicePairSignalingData) : null);
-  });
-  return () => unsub();
+  if (isServerBackendConnected()) {
+    return subscribeServerVoicePair(cleanCode, pairKey, (data) => {
+      cb((data as unknown as VoicePairSignalingData) || null);
+    });
+  }
+  cb(null);
+  return () => {};
 }
 
 export async function sendWebRtcSignal(

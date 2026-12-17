@@ -1,7 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { GripHorizontal, HeadphoneOff, Headphones, Mic, MicOff } from 'lucide-react';
 import { soundEngine } from '../utils/soundEngine';
-import { isFirebaseConnected } from '../services/roomService';
+import {
+  ensureRealtimeBackendConnected,
+  isFirebaseConnected,
+  isRealtimeBackendConnected,
+} from '../services/roomService';
+import { subscribeServerBackendStatus } from '../services/serverRealtimeClient';
 import {
   acquireVoiceChatSession,
   VoiceChatEngine,
@@ -50,11 +55,22 @@ export const FloatingVoiceControls: React.FC<FloatingVoiceControlsProps> = ({
     moved: boolean;
   }>({ active: false, startY: 0, startOffset: 0, moved: false });
 
+  const [backendReady, setBackendReady] = useState(() => isRealtimeBackendConnected());
+
   const cleanRoomCode = roomCode.trim().toUpperCase();
   const activeOnlineSession = Boolean(isOnlineRoom && cleanRoomCode);
 
   useEffect(() => {
-    if (!activeOnlineSession || !isFirebaseConnected()) {
+    const syncStatus = () => setBackendReady(isRealtimeBackendConnected());
+    const unsubStatus = subscribeServerBackendStatus(() => syncStatus());
+    void ensureRealtimeBackendConnected().then(() => syncStatus());
+    return () => {
+      unsubStatus();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!activeOnlineSession || (!backendReady && !isFirebaseConnected())) {
       setSnapshot(INITIAL_SNAPSHOT);
       setIsSpeakerOn(false);
       return;
@@ -75,7 +91,7 @@ export const FloatingVoiceControls: React.FC<FloatingVoiceControlsProps> = ({
       engineRef.current = null;
       session.release();
     };
-  }, [activeOnlineSession, cleanRoomCode, playerName]);
+  }, [activeOnlineSession, backendReady, cleanRoomCode, playerName]);
 
   useEffect(() => {
     if (!toastMsg) return;
@@ -117,14 +133,18 @@ export const FloatingVoiceControls: React.FC<FloatingVoiceControlsProps> = ({
       }
     };
 
-  const checkEnvironmentPreconditions = (): boolean => {
+  const checkEnvironmentPreconditions = async (): Promise<boolean> => {
     if (!activeOnlineSession) {
       setToastMsg('الصوت المباشر يعمل داخل الغرف الأونلاين فقط');
       return false;
     }
-    if (!isFirebaseConnected()) {
-      setToastMsg('يلزم الاتصال بالإنترنت لتشغيل الصوت');
+    const backend = await ensureRealtimeBackendConnected();
+    if (backend === 'none') {
+      setToastMsg('يلزم الاتصال بسيرفر الغرفة لتشغيل الصوت');
       return false;
+    }
+    if (!backendReady) {
+      setBackendReady(true);
     }
     return true;
   };
@@ -132,7 +152,10 @@ export const FloatingVoiceControls: React.FC<FloatingVoiceControlsProps> = ({
   const handleToggleSpeaker = () => {
     if (dragStateRef.current.moved) return;
     soundEngine.uiClick();
-    if (!checkEnvironmentPreconditions()) return;
+    if (!activeOnlineSession) {
+      setToastMsg('الصوت المباشر يعمل داخل الغرف الأونلاين فقط');
+      return;
+    }
 
     const nextOn = !isSpeakerOn;
     setIsSpeakerOn(nextOn);
@@ -146,15 +169,33 @@ export const FloatingVoiceControls: React.FC<FloatingVoiceControlsProps> = ({
         void el.play().catch(() => {});
       }
     });
+
+    if (!isRealtimeBackendConnected()) {
+      void ensureRealtimeBackendConnected().then((b) => {
+        if (b !== 'none') {
+          setBackendReady(true);
+        } else {
+          setToastMsg('تعذر الاتصال بسيرفر الصوت');
+        }
+      });
+    }
   };
 
   const handleToggleMic = async () => {
-    if (dragStateRef.current.moved) return;
+    if (dragStateRef.current.moved || micBusy) return;
     soundEngine.uiClick();
-    if (!checkEnvironmentPreconditions()) return;
+    const okEnv = await checkEnvironmentPreconditions();
+    if (!okEnv) return;
 
-    const engine = engineRef.current;
-    if (!engine || micBusy) return;
+    let engine = engineRef.current;
+    for (let i = 0; i < 8 && !engine; i++) {
+      await new Promise((r) => window.setTimeout(r, 35));
+      engine = engineRef.current;
+    }
+    if (!engine) {
+      setToastMsg('تعذر تهيئة جلسة الصوت، حاول مرة أخرى');
+      return;
+    }
 
     engine.resumeAudioContext();
 

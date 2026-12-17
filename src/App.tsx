@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Award, Gift, Settings, Trophy, Volume2, VolumeX } from 'lucide-react';
 import { GameCatalogItem, GameLaunchConfig } from './types/game';
 import { soundEngine } from './utils/soundEngine';
@@ -93,7 +93,7 @@ const GAME_CATALOG: GameCatalogItem[] = [
   },
 ];
 
-function useDigitalClock() {
+const LiveClockDisplay: React.FC<{ variant: 'desktop' | 'mobile' }> = React.memo(({ variant }) => {
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
     const iv = setInterval(() => setNow(new Date()), 1000);
@@ -110,8 +110,23 @@ function useDigitalClock() {
     month: 'short',
     day: 'numeric',
   });
-  return { timeStr, dateStr };
-}
+
+  if (variant === 'desktop') {
+    return (
+      <div className="hidden md:flex items-center gap-2 text-xs font-mono-tabular text-slate-300 whitespace-nowrap shrink-0">
+        <span className="text-amber-200 font-semibold">{timeStr}</span>
+        <span aria-hidden="true" className="text-slate-500">·</span>
+        <span className="text-slate-400">{dateStr}</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="sm:hidden text-[11px] font-mono-tabular text-amber-200/90 whitespace-nowrap shrink-0">
+      {timeStr} · {dateStr}
+    </div>
+  );
+});
 
 export default function App() {
   const [selectedCatalogGame, setSelectedCatalogGame] = useState<GameCatalogItem | null>(null);
@@ -131,7 +146,6 @@ export default function App() {
   const [profile, setProfile] = useState<PlayerProfile>(() => loadPlayerProfile());
   const [muted, setMuted] = useState(() => soundEngine.isMuted());
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
-  const { timeStr, dateStr } = useDigitalClock();
 
   const firebaseConfigured = firebaseReady || isFirebaseConfigured();
   const levelProgress = getLevelProgress(profile.xp);
@@ -186,6 +200,18 @@ export default function App() {
   const handleToggleMute = () => {
     setMuted(soundEngine.toggleMute());
   };
+
+  const handleCloseModeSelector = useCallback(() => setSelectedCatalogGame(null), []);
+  const handleLaunchFromModeSelector = useCallback((cfg: GameLaunchConfig) => {
+    setSelectedCatalogGame(null);
+    setActiveLaunch(cfg);
+  }, []);
+  const handleCloseInviteModal = useCallback(() => setInviteModal(null), []);
+  const handleLaunchFromInviteModal = useCallback((cfg: GameLaunchConfig) => {
+    setInviteModal(null);
+    setActiveLaunch(cfg);
+  }, []);
+  const handleOpenFirebaseModal = useCallback(() => setShowFirebaseModal(true), []);
 
   // Active Game Router
   if (activeLaunch) {
@@ -254,11 +280,7 @@ export default function App() {
           Majlis Royale
         </a>
 
-        <div className="hidden md:flex items-center gap-2 text-xs font-mono-tabular text-slate-300 whitespace-nowrap shrink-0">
-          <span className="text-amber-200 font-semibold">{timeStr}</span>
-          <span aria-hidden="true" className="text-slate-500">·</span>
-          <span className="text-slate-400">{dateStr}</span>
-        </div>
+        <LiveClockDisplay variant="desktop" />
 
         <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 min-w-0">
           {/* Player Level Badge & XP Progress Button */}
@@ -399,9 +421,7 @@ export default function App() {
           <h1 className="font-display text-base sm:text-2xl font-bold text-slate-100 tracking-tight truncate">
             Tabletop &amp; Parlor Suite
           </h1>
-          <div className="sm:hidden text-[11px] font-mono-tabular text-amber-200/90 whitespace-nowrap shrink-0">
-            {timeStr} · {dateStr}
-          </div>
+          <LiveClockDisplay variant="mobile" />
           <p className="hidden sm:block text-xs text-slate-400 whitespace-nowrap shrink-0">
             Smart AI · Pass &amp; Play · Live Multiplayer Rooms
           </p>
@@ -482,12 +502,9 @@ export default function App() {
       <ModeSelectorModal
         game={selectedCatalogGame}
         defaultPlayerName={profile.nickname}
-        onClose={() => setSelectedCatalogGame(null)}
-        onLaunch={(cfg) => {
-          setSelectedCatalogGame(null);
-          setActiveLaunch(cfg);
-        }}
-        onOpenFirebaseModal={() => setShowFirebaseModal(true)}
+        onClose={handleCloseModeSelector}
+        onLaunch={handleLaunchFromModeSelector}
+        onOpenFirebaseModal={handleOpenFirebaseModal}
       />
 
       {inviteModal && (
@@ -497,12 +514,9 @@ export default function App() {
           initialRoomCode={inviteModal.roomCode}
           initialTournamentCode={inviteModal.tournamentCode}
           initialNickname={profile.nickname}
-          onClose={() => setInviteModal(null)}
-          onLaunch={(cfg) => {
-            setInviteModal(null);
-            setActiveLaunch(cfg);
-          }}
-          onOpenServerSettings={() => setShowFirebaseModal(true)}
+          onClose={handleCloseInviteModal}
+          onLaunch={handleLaunchFromInviteModal}
+          onOpenServerSettings={handleOpenFirebaseModal}
         />
       )}
 
