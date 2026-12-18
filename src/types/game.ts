@@ -39,6 +39,7 @@ export interface GameLaunchConfig {
   chessTimeControl?: ChessTimeControl;
   koutchinaMode?: KoutchinaMode;
   roomCode?: string;
+  matchId?: string;
   localPlayerIndex?: number;
   isHost?: boolean;
   isSpectator?: boolean;
@@ -80,6 +81,9 @@ export interface RoomMeta {
   hostId: string;
   maxPlayers: number;
   status: 'waiting' | 'playing' | 'finished';
+  matchId?: string;
+  winner?: number | string | null;
+  endReason?: string | null;
   gameConfig: Partial<GameLaunchConfig>;
   rematchCount?: number;
   createdAt: number;
@@ -94,6 +98,9 @@ export interface RoomData<TState = unknown> {
   hostId: string;
   maxPlayers: number;
   status: 'waiting' | 'playing' | 'finished';
+  matchId?: string;
+  winner?: number | string | null;
+  endReason?: string | null;
   meta?: RoomMeta;
   players: Record<string, RoomPlayer>;
   spectators?: Record<string, RoomSpectator>;

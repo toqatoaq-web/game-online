@@ -27,6 +27,7 @@ export interface DominoState {
   matchWinner: 0 | 1 | null;
   lastMessage: string;
   turnId: number;
+  matchId?: string;
 }
 
 function shuffle<T>(arr: T[]): T[] {

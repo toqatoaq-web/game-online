@@ -17,7 +17,7 @@ import { GameShell } from '../../components/GameShell';
 import { TableCustomizerPopover } from '../../components/TableCustomizerPopover';
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
-import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { generateMatchId, getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
 import {
   awardMatchXp,
@@ -115,14 +115,27 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
     };
   }, []);
 
+  const [isRoomSynced, setIsRoomSynced] = useState<boolean>(config.mode !== 'online');
+  const isRoomSyncedRef = useRef<boolean>(config.mode !== 'online');
+  isRoomSyncedRef.current = isRoomSynced;
+  const activeMatchIdRef = useRef<string | null>(config.matchId || null);
+
   const matchXpAwardedRef = useRef(false);
   useEffect(() => {
-    if (state.matchWinner === null) {
+    if (!isRoomSynced || state.matchWinner === null) {
       matchXpAwardedRef.current = false;
       return;
     }
     if (config.isSpectator || matchXpAwardedRef.current) return;
     matchXpAwardedRef.current = true;
+    const matchId = activeMatchIdRef.current || config.matchId || 'local';
+    console.info('[MatchEnd]', {
+      game: 'tawla31',
+      roomCode: config.roomCode || 'offline',
+      matchId,
+      winner: state.matchWinner,
+      endReason: 'race_to_31',
+    });
     const won =
       config.mode === 'local' ||
       (config.mode === 'ai' && state.matchWinner === 0) ||
@@ -130,7 +143,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
     awardMatchXp({
       gameId: 'tawla31',
       won,
-      matchKey: `tawla31-${config.roomCode || 'local'}-${state.roundNumber}-${state.turnId}-${state.matchWinner}`,
+      matchKey: `tawla31-${config.roomCode || 'local'}-${matchId}-${state.roundNumber}-${state.turnId}-${state.matchWinner}`,
     });
     if (won && config.mode === 'online' && config.tournamentCode && config.tournamentMatchId) {
       void reportTournamentMatchWinner({
@@ -140,11 +153,13 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       });
     }
   }, [
+    isRoomSynced,
     state.matchWinner,
     state.roundNumber,
     state.turnId,
     config.mode,
     config.roomCode,
+    config.matchId,
     config.localPlayerIndex,
     config.isSpectator,
     config.tournamentCode,
@@ -161,6 +176,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
   const visualH = boardW && boardH ? (isRotatedQuarter ? boardW : boardH) : undefined;
 
   const isHumanTurn =
+    isRoomSynced &&
     !config.isSpectator &&
     state.roundWinner === null &&
     state.matchWinner === null &&
@@ -172,37 +188,81 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
     async (next: Tawla31State) => {
       if (config.isSpectator) return;
       if (config.mode === 'online' && config.roomCode) {
+        const matchId = activeMatchIdRef.current || config.matchId || undefined;
+        const payload: Tawla31State = matchId ? { ...next, matchId } : next;
         await updateRoomState(config.roomCode, {
-          gameState: next,
-          status: next.matchWinner !== null ? 'finished' : 'playing',
+          gameState: payload,
+          status: payload.matchWinner !== null ? 'finished' : 'playing',
+          ...(matchId ? { matchId } : {}),
+          ...(payload.matchWinner !== null
+            ? { winner: payload.matchWinner, endReason: 'race_to_31' }
+            : {}),
           turnStartedAt: Date.now(),
         });
       }
     },
-    [config.mode, config.roomCode, config.isSpectator]
+    [config.mode, config.roomCode, config.isSpectator, config.matchId]
   );
 
   const spectatorHydratedRef = useRef(false);
   useEffect(() => {
     if (config.mode !== 'online' || !config.roomCode) return;
     spectatorHydratedRef.current = false;
+    isRoomSyncedRef.current = false;
+    setIsRoomSynced(false);
     const unsub = subscribeToRoom<Tawla31State>(config.roomCode, (room: RoomData<Tawla31State> | null) => {
       if (!room) return;
-      if (!room.gameState && config.isHost && !config.isSpectator) {
-        const seeded = { ...stateRef.current, turnId: Math.max(1, stateRef.current.turnId) };
+      const targetMatchId = room.matchId || activeMatchIdRef.current || config.matchId || null;
+      if (targetMatchId) activeMatchIdRef.current = targetMatchId;
+
+      if (
+        !isRoomSyncedRef.current &&
+        room.status !== 'playing' &&
+        !(config.isSpectator && room.status === 'finished' && room.gameState)
+      ) {
+        return;
+      }
+
+      const incoming = room.gameState;
+      const incomingMatchId = incoming?.matchId;
+      const hasStaleOrMissingState =
+        !incoming || (Boolean(targetMatchId) && incomingMatchId !== targetMatchId);
+
+      if (
+        hasStaleOrMissingState &&
+        room.status === 'playing' &&
+        config.isHost &&
+        !config.isSpectator
+      ) {
+        const seeded: Tawla31State = {
+          ...createTawla31RoundState([0, 0], 1, 0, 1, config.playerNames),
+          ...(targetMatchId ? { matchId: targetMatchId } : {}),
+        };
+        isRoomSyncedRef.current = true;
+        setIsRoomSynced(true);
         setState(seeded);
         updateRoomState(config.roomCode!, {
           gameState: seeded,
           status: 'playing',
+          ...(targetMatchId ? { matchId: targetMatchId } : {}),
+          winner: null,
+          endReason: null,
           turnStartedAt: Date.now(),
         });
         return;
       }
+
+      if (!incoming) return;
+      if (targetMatchId && incomingMatchId !== targetMatchId) return;
+
+      const needsInitialSync = !isRoomSyncedRef.current;
       const needsSpectatorInit = Boolean(config.isSpectator && !spectatorHydratedRef.current);
-      if (room.gameState && (needsSpectatorInit || room.gameState.turnId > stateRef.current.turnId)) {
+      if (needsInitialSync || needsSpectatorInit || incoming.turnId > stateRef.current.turnId) {
         spectatorHydratedRef.current = true;
+        isRoomSyncedRef.current = true;
+        setIsRoomSynced(true);
         clearPendingTimers();
-        setState(room.gameState);
+        setState(incoming);
         setSelectedPoint(null);
         setSelectedDieIndex(null);
         setTurnUndoStack([]);
@@ -210,7 +270,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       }
     });
     return () => unsub();
-  }, [config.mode, config.roomCode, config.isHost, config.isSpectator, clearPendingTimers]);
+  }, [config.mode, config.roomCode, config.isHost, config.isSpectator, config.matchId, config.playerNames, clearPendingTimers]);
 
   // Keep selectedDieIndex synced to an unused die automatically
   useEffect(() => {
@@ -475,13 +535,34 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
 
   const handleRestartMatch = () => {
     clearPendingTimers();
-    const fresh = createTawla31RoundState([0, 0], 1, 0, state.turnId + 1, config.playerNames);
+    const nextMatchId =
+      config.mode === 'online' ? generateMatchId() : activeMatchIdRef.current || undefined;
+    if (nextMatchId) activeMatchIdRef.current = nextMatchId;
+    const fresh: Tawla31State = {
+      ...createTawla31RoundState(
+        [0, 0],
+        1,
+        0,
+        config.mode === 'online' ? Math.max(1, stateRef.current.turnId + 1) : state.turnId + 1,
+        config.playerNames
+      ),
+      ...(nextMatchId ? { matchId: nextMatchId } : {}),
+    };
     setTurnUndoStack([]);
     setTurnMovesComplete(false);
     setSelectedPoint(null);
     setSelectedDieIndex(null);
     setState(fresh);
-    syncOnline(fresh);
+    if (config.mode === 'online' && config.roomCode && !config.isSpectator) {
+      void updateRoomState(config.roomCode, {
+        gameState: fresh,
+        status: 'playing',
+        ...(nextMatchId ? { matchId: nextMatchId } : {}),
+        winner: null,
+        endReason: null,
+        turnStartedAt: Date.now(),
+      });
+    }
   };
 
   const handleSelectTheme = async (id: Tawla31BoardThemeId) => {
@@ -559,7 +640,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       config={config}
       landscapeRecommended
       statusBanner={state.lastMessage}
-      victoryActive={state.roundWinner !== null || state.matchWinner !== null}
+      victoryActive={isRoomSynced && (state.roundWinner !== null || state.matchWinner !== null)}
       onExit={onExit}
       onRestart={handleRestartMatch}
       headerRightExtra={
@@ -944,7 +1025,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       )}
 
       {/* Round / Match Winner Modal */}
-      {state.roundWinner !== null && (
+      {isRoomSynced && state.roundWinner !== null && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
           <div className="glass-panel rounded-2xl w-full max-w-sm p-6 text-center space-y-4">
             <Trophy className="w-12 h-12 text-amber-300 mx-auto" />

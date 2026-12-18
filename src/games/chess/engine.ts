@@ -46,6 +46,7 @@ export interface ChessState {
   clocksMs: { w: number; b: number };
   unlimitedClock: boolean;
   turnId: number;
+  matchId?: string;
 }
 
 const PIECE_VALUES: Record<PieceType, number> = {

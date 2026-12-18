@@ -14,7 +14,7 @@ import {
   useCosmeticsPreferences,
 } from '../../services/cosmeticsService';
 import { soundEngine } from '../../utils/soundEngine';
-import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { generateMatchId, getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
 import {
   awardMatchXp,
@@ -446,7 +446,13 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
     powerStartLocalY: 0,
   });
 
+  const [isRoomSynced, setIsRoomSynced] = useState<boolean>(config.mode !== 'online');
+  const isRoomSyncedRef = useRef<boolean>(config.mode !== 'online');
+  isRoomSyncedRef.current = isRoomSynced;
+  const activeMatchIdRef = useRef<string | null>(config.matchId || null);
+
   const isHumanTurn =
+    isRoomSynced &&
     !config.isSpectator &&
     match.winner === null &&
     !isShooting &&
@@ -502,12 +508,20 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
 
   const matchXpAwardedRef = useRef(false);
   useEffect(() => {
-    if (match.winner === null) {
+    if (!isRoomSynced || match.winner === null) {
       matchXpAwardedRef.current = false;
       return;
     }
     if (config.isSpectator || matchXpAwardedRef.current) return;
     matchXpAwardedRef.current = true;
+    const matchId = activeMatchIdRef.current || config.matchId || 'local';
+    console.info('[MatchEnd]', {
+      game: 'pool',
+      roomCode: config.roomCode || 'offline',
+      matchId,
+      winner: match.winner,
+      endReason: match.winReason || '8ball',
+    });
     const won =
       config.mode === 'local' ||
       (config.mode === 'ai' && match.winner === 0) ||
@@ -515,7 +529,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
     awardMatchXp({
       gameId: 'pool',
       won,
-      matchKey: `pool-${config.roomCode || 'local'}-${match.turnId}-${match.winner}`,
+      matchKey: `pool-${config.roomCode || 'local'}-${matchId}-${match.turnId}-${match.winner}`,
     });
     if (won && config.mode === 'online' && config.tournamentCode && config.tournamentMatchId) {
       void reportTournamentMatchWinner({
@@ -525,10 +539,13 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
       });
     }
   }, [
+    isRoomSynced,
     match.winner,
+    match.winReason,
     match.turnId,
     config.mode,
     config.roomCode,
+    config.matchId,
     config.localPlayerIndex,
     config.isSpectator,
     config.tournamentCode,
@@ -542,7 +559,14 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
   }, [unlockToast]);
 
   const handleRestart = useCallback(async () => {
-    const fresh = createInitialMatchState(config.playerNames);
+    const nextMatchId =
+      config.mode === 'online' ? generateMatchId() : activeMatchIdRef.current || undefined;
+    if (nextMatchId) activeMatchIdRef.current = nextMatchId;
+    const fresh: PoolMatchState = {
+      ...createInitialMatchState(config.playerNames),
+      turnId: config.mode === 'online' ? Math.max(1, matchRef.current.turnId + 1) : 0,
+      ...(nextMatchId ? { matchId: nextMatchId } : {}),
+    };
     simBallsRef.current = fresh.balls.map((b) => ({ ...b }));
     droppingBallsRef.current = [];
     isSimulatingRef.current = false;
@@ -556,6 +580,9 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
       await updateRoomState(config.roomCode, {
         status: 'playing',
         gameState: fresh,
+        ...(nextMatchId ? { matchId: nextMatchId } : {}),
+        winner: null,
+        endReason: null,
         turnStartedAt: Date.now(),
       });
     }
@@ -565,35 +592,75 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
   useEffect(() => {
     if (config.mode !== 'online' || !config.roomCode) return;
     spectatorHydratedRef.current = false;
+    isRoomSyncedRef.current = false;
+    setIsRoomSynced(false);
     const unsub = subscribeToRoom<PoolMatchState>(
       config.roomCode,
       (room: RoomData<PoolMatchState> | null) => {
         if (!room) return;
-        if (!room.gameState && config.isHost && !config.isSpectator) {
-          const seeded = { ...matchRef.current, turnId: Math.max(1, matchRef.current.turnId) };
+        const targetMatchId = room.matchId || activeMatchIdRef.current || config.matchId || null;
+        if (targetMatchId) activeMatchIdRef.current = targetMatchId;
+
+        if (
+          !isRoomSyncedRef.current &&
+          room.status !== 'playing' &&
+          !(config.isSpectator && room.status === 'finished' && room.gameState)
+        ) {
+          return;
+        }
+
+        const incoming = room.gameState;
+        const incomingMatchId = incoming?.matchId;
+        const hasStaleOrMissingState =
+          !incoming || (Boolean(targetMatchId) && incomingMatchId !== targetMatchId);
+
+        if (
+          hasStaleOrMissingState &&
+          room.status === 'playing' &&
+          config.isHost &&
+          !config.isSpectator
+        ) {
+          const seeded: PoolMatchState = {
+            ...createInitialMatchState(config.playerNames),
+            turnId: 1,
+            ...(targetMatchId ? { matchId: targetMatchId } : {}),
+          };
+          simBallsRef.current = seeded.balls.map((b) => ({ ...b }));
+          isRoomSyncedRef.current = true;
+          setIsRoomSynced(true);
           setMatch(seeded);
+          setShotTimeLeft(selectedCueRef.current.shotTimerSec);
           updateRoomState(config.roomCode!, {
             gameState: seeded,
             status: 'playing',
+            ...(targetMatchId ? { matchId: targetMatchId } : {}),
+            winner: null,
+            endReason: null,
             turnStartedAt: Date.now(),
           });
           return;
         }
+
+        if (!incoming) return;
+        if (targetMatchId && incomingMatchId !== targetMatchId) return;
+
+        const needsInitialSync = !isRoomSyncedRef.current;
         const needsSpectatorInit = Boolean(config.isSpectator && !spectatorHydratedRef.current);
         if (
-          room.gameState &&
-          (needsSpectatorInit || room.gameState.turnId > matchRef.current.turnId) &&
+          (needsInitialSync || needsSpectatorInit || incoming.turnId > matchRef.current.turnId) &&
           !isSimulatingRef.current
         ) {
           spectatorHydratedRef.current = true;
-          simBallsRef.current = room.gameState.balls.map((b) => ({ ...b }));
-          setMatch(room.gameState);
+          isRoomSyncedRef.current = true;
+          setIsRoomSynced(true);
+          simBallsRef.current = incoming.balls.map((b) => ({ ...b }));
+          setMatch(incoming);
           setShotTimeLeft(selectedCueRef.current.shotTimerSec);
         }
       }
     );
     return () => unsub();
-  }, [config.mode, config.roomCode, config.isHost, config.isSpectator]);
+  }, [config.mode, config.roomCode, config.isHost, config.isSpectator, config.matchId, config.playerNames]);
 
   const fireShot = useCallback(
     (angle: number, power: number, appliedSpin: SpinOffset) => {
@@ -636,13 +703,14 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
   }, [match.turnId, selectedCue.shotTimerSec]);
 
   useEffect(() => {
-    if (match.winner !== null || isShooting) return;
+    if (!isRoomSynced || match.winner !== null || isShooting) return;
     const iv = setInterval(() => {
       setShotTimeLeft((prev) => {
         if (prev <= 1) {
           if (isHumanTurnRef.current) {
             const opp: 0 | 1 = matchRef.current.currentPlayer === 0 ? 1 : 0;
             const oppName = config.playerNames[opp] || `Player ${opp + 1}`;
+            const matchId = activeMatchIdRef.current || config.matchId || undefined;
             const nextState: PoolMatchState = {
               ...matchRef.current,
               currentPlayer: opp,
@@ -650,11 +718,16 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
               foulReason: 'Shot clock expired!',
               lastMessage: `Time expired! ${oppName} has Ball-in-Hand.`,
               turnId: matchRef.current.turnId + 1,
+              ...(matchId ? { matchId } : {}),
             };
             soundEngine.foulBuzz();
             setMatch(nextState);
-            if (config.mode === 'online' && config.roomCode) {
-              updateRoomState(config.roomCode, { gameState: nextState, turnStartedAt: Date.now() });
+            if (config.mode === 'online' && config.roomCode && !config.isSpectator) {
+              updateRoomState(config.roomCode, {
+                gameState: nextState,
+                ...(matchId ? { matchId } : {}),
+                turnStartedAt: Date.now(),
+              });
             }
           }
           return selectedCueRef.current.shotTimerSec;
@@ -663,7 +736,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
       });
     }, 1000);
     return () => clearInterval(iv);
-  }, [match.winner, isShooting, config]);
+  }, [isRoomSynced, match.winner, isShooting, config]);
 
   // Smart AI Turn trigger
   useEffect(() => {
@@ -889,29 +962,40 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
             shotRecordRef.current,
             config.playerNames
           );
-          simBallsRef.current = nextState.balls.map((b) => ({ ...b }));
-          setMatch(nextState);
+          const matchId = activeMatchIdRef.current || config.matchId || undefined;
+          const syncedNextState: PoolMatchState = matchId
+            ? { ...nextState, matchId }
+            : nextState;
+          simBallsRef.current = syncedNextState.balls.map((b) => ({ ...b }));
+          setMatch(syncedNextState);
 
           const humanActor =
             config.mode === 'local' ||
             (config.mode === 'ai' && prevPlayer === 0) ||
             (config.mode === 'online' && prevPlayer === (config.localPlayerIndex ?? 0));
           const humanWon =
-            nextState.winner !== null &&
+            syncedNextState.winner !== null &&
             (config.mode === 'local' ||
-              (config.mode === 'ai' && nextState.winner === 0) ||
-              (config.mode === 'online' && nextState.winner === (config.localPlayerIndex ?? 0)));
+              (config.mode === 'ai' && syncedNextState.winner === 0) ||
+              (config.mode === 'online' && syncedNextState.winner === (config.localPlayerIndex ?? 0)));
           recordCareerProgress(
             humanActor ? shotRecordRef.current.pocketedBallIds.length : 0,
             humanWon
           );
 
-          if (nextState.foulReason) soundEngine.foulBuzz();
-          if (nextState.winner !== null) soundEngine.winFanfare();
-          if (config.mode === 'online' && config.roomCode) {
+          if (syncedNextState.foulReason) soundEngine.foulBuzz();
+          if (syncedNextState.winner !== null) soundEngine.winFanfare();
+          if (config.mode === 'online' && config.roomCode && !config.isSpectator) {
             updateRoomState(config.roomCode, {
-              gameState: nextState,
-              status: nextState.winner !== null ? 'finished' : 'playing',
+              gameState: syncedNextState,
+              status: syncedNextState.winner !== null ? 'finished' : 'playing',
+              ...(matchId ? { matchId } : {}),
+              ...(syncedNextState.winner !== null
+                ? {
+                    winner: syncedNextState.winner,
+                    endReason: syncedNextState.winReason || '8ball',
+                  }
+                : {}),
               turnStartedAt: Date.now(),
             });
           }
@@ -1183,7 +1267,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
 
     rafId = requestAnimationFrame(renderFrame);
     return () => cancelAnimationFrame(rafId);
-  }, [config.playerNames, config.mode, config.roomCode, config.localPlayerIndex, recordCareerProgress]);
+  }, [config.playerNames, config.mode, config.roomCode, config.localPlayerIndex, config.isSpectator, config.matchId, recordCareerProgress]);
 
   const solidsLeft = match.balls.filter((b) => !b.pocketed && b.id >= 1 && b.id <= 7);
   const stripesLeft = match.balls.filter((b) => !b.pocketed && b.id >= 9 && b.id <= 15);
@@ -1430,7 +1514,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
       )}
 
       {/* Match Winner Overlay */}
-      {match.winner !== null && (
+      {isRoomSynced && match.winner !== null && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
           <div className="glass-panel rounded-2xl w-full max-w-sm p-6 text-center space-y-4">
             <Trophy className="w-12 h-12 text-amber-300 mx-auto" />
@@ -1472,7 +1556,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
       title="8-Ball Pool"
       config={config}
       statusBanner={match.lastMessage}
-      victoryActive={match.winner !== null}
+      victoryActive={isRoomSynced && match.winner !== null}
       onExit={onExit}
       onRestart={handleRestart}
       headerRightExtra={

@@ -391,6 +391,8 @@ function provisionBracketMatchRoomOnServer(
     },
   };
 
+  const matchId = `m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
   const meta: RoomMeta = {
     code: roomCode,
     gameId: tournament.gameId,
@@ -398,6 +400,9 @@ function provisionBracketMatchRoomOnServer(
     hostId: p0.id,
     maxPlayers: 2,
     status: 'playing',
+    matchId,
+    winner: null,
+    endReason: null,
     gameConfig,
     rematchCount: 0,
     createdAt: now,
@@ -411,6 +416,9 @@ function provisionBracketMatchRoomOnServer(
     hostId: p0.id,
     maxPlayers: 2,
     status: 'playing',
+    matchId,
+    winner: null,
+    endReason: null,
     meta,
     players,
     gameConfig,
@@ -500,6 +508,8 @@ async function startServer() {
       ...(body.titleLabel ? { titleLabel: body.titleLabel } : {}),
     };
 
+    const matchId = `m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
     const meta: RoomMeta = {
       code,
       gameId: body.gameId || 'pool',
@@ -508,6 +518,9 @@ async function startServer() {
       hostId,
       maxPlayers,
       status: 'waiting',
+      matchId,
+      winner: null,
+      endReason: null,
       gameConfig: body.gameConfig || {},
       rematchCount: 0,
       createdAt: now,
@@ -522,6 +535,9 @@ async function startServer() {
       hostId,
       maxPlayers,
       status: 'waiting',
+      matchId,
+      winner: null,
+      endReason: null,
       meta,
       players: { [hostId]: hostPlayer },
       gameConfig: body.gameConfig || {},
@@ -723,12 +739,24 @@ async function startServer() {
       return;
     }
     const patch = (req.body || {}) as Partial<
-      Pick<RoomData, 'status' | 'gameState' | 'turnStartedAt' | 'gameConfig' | 'lastAction'>
+      Pick<RoomData, 'status' | 'gameState' | 'turnStartedAt' | 'gameConfig' | 'lastAction' | 'matchId' | 'winner' | 'endReason'>
     >;
     const now = Date.now();
     if (patch.status !== undefined) {
       room.status = patch.status;
       if (room.meta) room.meta.status = patch.status;
+    }
+    if (patch.matchId !== undefined) {
+      room.matchId = patch.matchId;
+      if (room.meta) room.meta.matchId = patch.matchId;
+    }
+    if (patch.winner !== undefined) {
+      room.winner = patch.winner;
+      if (room.meta) room.meta.winner = patch.winner;
+    }
+    if (patch.endReason !== undefined) {
+      room.endReason = patch.endReason;
+      if (room.meta) room.meta.endReason = patch.endReason;
     }
     if (patch.gameConfig !== undefined) {
       room.gameConfig = patch.gameConfig;
@@ -833,7 +861,11 @@ async function startServer() {
       resetPlayers[k] = { ...p, wantsRematch: false };
     }
     const nextCount = (room.rematchCount || 0) + 1;
+    const nextMatchId = `m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     room.status = 'playing';
+    room.matchId = nextMatchId;
+    room.winner = null;
+    room.endReason = null;
     room.players = resetPlayers;
     room.gameState = null;
     room.turnStartedAt = now;
@@ -843,6 +875,9 @@ async function startServer() {
     room.updatedAt = now;
     if (room.meta) {
       room.meta.status = 'playing';
+      room.meta.matchId = nextMatchId;
+      room.meta.winner = null;
+      room.meta.endReason = null;
       room.meta.rematchCount = nextCount;
       room.meta.updatedAt = now;
     }
@@ -1015,6 +1050,8 @@ async function startServer() {
         ...(body.titleLabel ? { titleLabel: body.titleLabel } : {}),
       };
 
+      const matchId = `m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
       const meta: RoomMeta = {
         code: roomCode,
         gameId,
@@ -1022,6 +1059,9 @@ async function startServer() {
         hostId: waiter.playerId,
         maxPlayers: 2,
         status: 'playing',
+        matchId,
+        winner: null,
+        endReason: null,
         gameConfig,
         rematchCount: 0,
         createdAt: now,
@@ -1035,6 +1075,9 @@ async function startServer() {
         hostId: waiter.playerId,
         maxPlayers: 2,
         status: 'playing',
+        matchId,
+        winner: null,
+        endReason: null,
         meta,
         players: {
           [waiter.playerId]: p0,

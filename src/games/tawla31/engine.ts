@@ -14,6 +14,7 @@ export interface Tawla31State {
   matchWinner: 0 | 1 | null;
   lastMessage: string;
   turnId: number;
+  matchId?: string;
 }
 
 export interface Tawla31Move {

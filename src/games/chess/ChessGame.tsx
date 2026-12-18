@@ -5,7 +5,7 @@ import { GameShell } from '../../components/GameShell';
 import { TableCustomizerPopover } from '../../components/TableCustomizerPopover';
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
-import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { generateMatchId, getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
 import { awardMatchXp } from '../../services/playerProfileService';
 import {
@@ -77,7 +77,13 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
         : 'b'
       : 'w';
 
+  const [isRoomSynced, setIsRoomSynced] = useState<boolean>(config.mode !== 'online');
+  const isRoomSyncedRef = useRef<boolean>(config.mode !== 'online');
+  isRoomSyncedRef.current = isRoomSynced;
+  const activeMatchIdRef = useRef<string | null>(config.matchId || null);
+
   const isHumanTurn =
+    isRoomSynced &&
     !config.isSpectator &&
     state.status === 'playing' &&
     (config.mode === 'local' ||
@@ -88,51 +94,111 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
     async (next: ChessState) => {
       if (config.isSpectator) return;
       if (config.mode === 'online' && config.roomCode) {
+        const matchId = activeMatchIdRef.current || config.matchId || undefined;
+        const payload: ChessState = matchId ? { ...next, matchId } : next;
         await updateRoomState(config.roomCode, {
-          gameState: next,
-          status: next.status !== 'playing' ? 'finished' : 'playing',
+          gameState: payload,
+          status: payload.status !== 'playing' ? 'finished' : 'playing',
+          ...(matchId ? { matchId } : {}),
+          ...(payload.status !== 'playing'
+            ? { winner: payload.winner, endReason: payload.status }
+            : {}),
           turnStartedAt: Date.now(),
         });
       }
     },
-    [config.mode, config.roomCode, config.isSpectator]
+    [config.mode, config.roomCode, config.isSpectator, config.matchId]
   );
 
   const spectatorHydratedRef = useRef(false);
   useEffect(() => {
     if (config.mode !== 'online' || !config.roomCode) return;
     spectatorHydratedRef.current = false;
+    isRoomSyncedRef.current = false;
+    setIsRoomSynced(false);
     const unsub = subscribeToRoom<ChessState>(config.roomCode, (room: RoomData<ChessState> | null) => {
       if (!room) return;
-      if (!room.gameState && config.isHost && !config.isSpectator) {
-        const seeded = { ...stateRef.current, turnId: Math.max(1, stateRef.current.turnId) };
+      const targetMatchId = room.matchId || activeMatchIdRef.current || config.matchId || null;
+      if (targetMatchId) activeMatchIdRef.current = targetMatchId;
+
+      if (
+        !isRoomSyncedRef.current &&
+        room.status !== 'playing' &&
+        !(config.isSpectator && room.status === 'finished' && room.gameState)
+      ) {
+        return;
+      }
+
+      const incoming = room.gameState;
+      const incomingMatchId = incoming?.matchId;
+      const hasStaleOrMissingState =
+        !incoming || (Boolean(targetMatchId) && incomingMatchId !== targetMatchId);
+
+      if (
+        hasStaleOrMissingState &&
+        room.status === 'playing' &&
+        config.isHost &&
+        !config.isSpectator
+      ) {
+        const seeded: ChessState = {
+          ...createInitialChessState(config.chessTimeControl || 'rapid10'),
+          turnId: 1,
+          ...(targetMatchId ? { matchId: targetMatchId } : {}),
+        };
+        isRoomSyncedRef.current = true;
+        setIsRoomSynced(true);
         setState(seeded);
         updateRoomState(config.roomCode!, {
           gameState: seeded,
           status: 'playing',
+          ...(targetMatchId ? { matchId: targetMatchId } : {}),
+          winner: null,
+          endReason: null,
           turnStartedAt: Date.now(),
         });
         return;
       }
+
+      if (!incoming) return;
+      if (targetMatchId && incomingMatchId !== targetMatchId) return;
+
+      const needsInitialSync = !isRoomSyncedRef.current;
       const needsSpectatorInit = Boolean(config.isSpectator && !spectatorHydratedRef.current);
-      if (room.gameState && (needsSpectatorInit || room.gameState.turnId > stateRef.current.turnId)) {
+      if (needsInitialSync || needsSpectatorInit || incoming.turnId > stateRef.current.turnId) {
         spectatorHydratedRef.current = true;
-        setState(room.gameState);
+        isRoomSyncedRef.current = true;
+        setIsRoomSynced(true);
+        setState(incoming);
         setSelectedSq(null);
         setPendingPromo(null);
       }
     });
     return () => unsub();
-  }, [config.mode, config.roomCode, config.isHost, config.isSpectator]);
+  }, [
+    config.mode,
+    config.roomCode,
+    config.isHost,
+    config.isSpectator,
+    config.matchId,
+    config.chessTimeControl,
+  ]);
 
   const matchXpAwardedRef = useRef(false);
   useEffect(() => {
-    if (state.status === 'playing' || state.winner === null) {
+    if (!isRoomSynced || state.status === 'playing' || state.winner === null) {
       matchXpAwardedRef.current = false;
       return;
     }
     if (config.isSpectator || matchXpAwardedRef.current) return;
     matchXpAwardedRef.current = true;
+    const matchId = activeMatchIdRef.current || config.matchId || 'local';
+    console.info('[MatchEnd]', {
+      game: 'chess',
+      roomCode: config.roomCode || 'offline',
+      matchId,
+      winner: state.winner,
+      endReason: state.status,
+    });
     const won =
       state.winner !== 'draw' &&
       (config.mode === 'local' ||
@@ -141,7 +207,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
     awardMatchXp({
       gameId: 'chess',
       won,
-      matchKey: `chess-${config.roomCode || 'local'}-${state.turnId}-${state.status}-${state.winner}`,
+      matchKey: `chess-${config.roomCode || 'local'}-${matchId}-${state.turnId}-${state.status}-${state.winner}`,
     });
     if (won && config.mode === 'online' && config.tournamentCode && config.tournamentMatchId) {
       void reportTournamentMatchWinner({
@@ -151,12 +217,14 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
       });
     }
   }, [
+    isRoomSynced,
     state.status,
     state.winner,
     state.turnId,
     myColor,
     config.mode,
     config.roomCode,
+    config.matchId,
     config.isSpectator,
     config.tournamentCode,
     config.tournamentMatchId,
@@ -164,7 +232,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
 
   // Chess Clocks tick (100ms precision for <10s tenths display)
   useEffect(() => {
-    if (state.unlimitedClock || state.status !== 'playing') return;
+    if (!isRoomSynced || state.unlimitedClock || state.status !== 'playing') return;
     const iv = setInterval(() => {
       setState((prev) => {
         if (prev.status !== 'playing' || prev.unlimitedClock) return prev;
@@ -172,13 +240,18 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
         const nextMs = Math.max(0, prev.clocksMs[active] - 100);
         const nextClocks = { ...prev.clocksMs, [active]: nextMs };
         if (nextMs === 0) {
+          if (config.mode === 'online' && !config.isHost) {
+            return { ...prev, clocksMs: { ...prev.clocksMs, [active]: 100 } };
+          }
           soundEngine.foulBuzz();
+          const matchId = activeMatchIdRef.current || config.matchId || undefined;
           const timedOut: ChessState = {
             ...prev,
             clocksMs: nextClocks,
             status: 'timeout',
             winner: active === 'w' ? 'b' : 'w',
             turnId: prev.turnId + 1,
+            ...(matchId ? { matchId } : {}),
           };
           if (config.mode === 'online' && config.isHost) {
             syncOnline(timedOut);
@@ -189,7 +262,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
       });
     }, 100);
     return () => clearInterval(iv);
-  }, [state.unlimitedClock, state.status, config.mode, config.isHost, syncOnline]);
+  }, [isRoomSynced, state.unlimitedClock, state.status, config.mode, config.isHost, config.matchId, syncOnline]);
 
   const legalMoves = useMemo(
     () =>
@@ -264,12 +337,28 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
   };
 
   const handleRestart = (nextTime: TimePreset = timeCtrl) => {
-    const fresh = createInitialChessState(nextTime);
+    const nextMatchId =
+      config.mode === 'online' ? generateMatchId() : activeMatchIdRef.current || undefined;
+    if (nextMatchId) activeMatchIdRef.current = nextMatchId;
+    const fresh: ChessState = {
+      ...createInitialChessState(nextTime),
+      turnId: config.mode === 'online' ? Math.max(1, stateRef.current.turnId + 1) : 0,
+      ...(nextMatchId ? { matchId: nextMatchId } : {}),
+    };
     setTimeCtrl(nextTime);
     setSelectedSq(null);
     setPendingPromo(null);
     setState(fresh);
-    syncOnline(fresh);
+    if (config.mode === 'online' && config.roomCode && !config.isSpectator) {
+      void updateRoomState(config.roomCode, {
+        gameState: fresh,
+        status: 'playing',
+        ...(nextMatchId ? { matchId: nextMatchId } : {}),
+        winner: null,
+        endReason: null,
+        turnStartedAt: Date.now(),
+      });
+    }
   };
 
   const rowIndices = flipped ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
@@ -370,7 +459,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
       title="3D Chess Realm"
       config={config}
       statusBanner={state.inCheck ? 'Check!' : `${state.turn === 'w' ? whiteName : blackName}'s Turn`}
-      victoryActive={state.status === 'checkmate' || state.status === 'timeout'}
+      victoryActive={isRoomSynced && (state.status === 'checkmate' || state.status === 'timeout')}
       onExit={onExit}
       onRestart={() => handleRestart(timeCtrl)}
       headerRightExtra={
@@ -608,7 +697,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
       )}
 
       {/* Game Over Modal */}
-      {state.status !== 'playing' && (
+      {isRoomSynced && state.status !== 'playing' && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
           <div className="glass-panel rounded-2xl w-full max-w-sm p-6 text-center space-y-4">
             <Trophy className="w-12 h-12 text-amber-300 mx-auto" />

@@ -22,7 +22,7 @@ import { GameShell, useGameShellSocial } from '../../components/GameShell';
 import { TableCustomizerPopover } from '../../components/TableCustomizerPopover';
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
-import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { generateMatchId, getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
 import {
   awardMatchXp,
@@ -157,7 +157,13 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
 
   const currentSeat = state.activeSeats[state.currentSeatIndex];
 
+  const [isRoomSynced, setIsRoomSynced] = useState<boolean>(config.mode !== 'online');
+  const isRoomSyncedRef = useRef<boolean>(config.mode !== 'online');
+  isRoomSyncedRef.current = isRoomSynced;
+  const activeMatchIdRef = useRef<string | null>(config.matchId || null);
+
   const isHumanTurn =
+    isRoomSynced &&
     !config.isSpectator &&
     !state.winnerText &&
     !animatingToken &&
@@ -170,49 +176,102 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
     async (next: LudoState) => {
       if (config.isSpectator) return;
       if (config.mode === 'online' && config.roomCode) {
+        const matchId = activeMatchIdRef.current || config.matchId || undefined;
+        const payload: LudoState = matchId ? { ...next, matchId } : next;
         await updateRoomState(config.roomCode, {
-          gameState: next,
-          status: next.winnerText ? 'finished' : 'playing',
+          gameState: payload,
+          status: payload.winnerText ? 'finished' : 'playing',
+          ...(matchId ? { matchId } : {}),
+          ...(payload.winnerText
+            ? { winner: payload.winnerText, endReason: 'all_tokens_home' }
+            : {}),
           turnStartedAt: Date.now(),
         });
       }
     },
-    [config.mode, config.roomCode, config.isSpectator]
+    [config.mode, config.roomCode, config.isSpectator, config.matchId]
   );
 
   const spectatorHydratedRef = useRef(false);
   useEffect(() => {
     if (config.mode !== 'online' || !config.roomCode) return;
     spectatorHydratedRef.current = false;
+    isRoomSyncedRef.current = false;
+    setIsRoomSynced(false);
     const unsub = subscribeToRoom<LudoState>(config.roomCode, (room: RoomData<LudoState> | null) => {
       if (!room) return;
-      if (!room.gameState && config.isHost && !config.isSpectator) {
-        const seeded = { ...stateRef.current, turnId: Math.max(1, stateRef.current.turnId) };
+      const targetMatchId = room.matchId || activeMatchIdRef.current || config.matchId || null;
+      if (targetMatchId) activeMatchIdRef.current = targetMatchId;
+
+      if (
+        !isRoomSyncedRef.current &&
+        room.status !== 'playing' &&
+        !(config.isSpectator && room.status === 'finished' && room.gameState)
+      ) {
+        return;
+      }
+
+      const incoming = room.gameState;
+      const incomingMatchId = incoming?.matchId;
+      const hasStaleOrMissingState =
+        !incoming || (Boolean(targetMatchId) && incomingMatchId !== targetMatchId);
+
+      if (
+        hasStaleOrMissingState &&
+        room.status === 'playing' &&
+        config.isHost &&
+        !config.isSpectator
+      ) {
+        const seeded: LudoState = {
+          ...createInitialLudoState(config.ludoVariant || '4p', config.playerNames),
+          turnId: 1,
+          ...(targetMatchId ? { matchId: targetMatchId } : {}),
+        };
+        isRoomSyncedRef.current = true;
+        setIsRoomSynced(true);
         setState(seeded);
         updateRoomState(config.roomCode!, {
           gameState: seeded,
           status: 'playing',
+          ...(targetMatchId ? { matchId: targetMatchId } : {}),
+          winner: null,
+          endReason: null,
           turnStartedAt: Date.now(),
         });
         return;
       }
+
+      if (!incoming) return;
+      if (targetMatchId && incomingMatchId !== targetMatchId) return;
+
+      const needsInitialSync = !isRoomSyncedRef.current;
       const needsSpectatorInit = Boolean(config.isSpectator && !spectatorHydratedRef.current);
-      if (room.gameState && (needsSpectatorInit || room.gameState.turnId > stateRef.current.turnId)) {
+      if (needsInitialSync || needsSpectatorInit || incoming.turnId > stateRef.current.turnId) {
         spectatorHydratedRef.current = true;
-        setState(room.gameState);
+        isRoomSyncedRef.current = true;
+        setIsRoomSynced(true);
+        setState(incoming);
       }
     });
     return () => unsub();
-  }, [config.mode, config.roomCode, config.isHost, config.isSpectator]);
+  }, [config.mode, config.roomCode, config.isHost, config.isSpectator, config.matchId, config.ludoVariant, config.playerNames]);
 
   const matchXpAwardedRef = useRef(false);
   useEffect(() => {
-    if (!state.winnerText) {
+    if (!isRoomSynced || !state.winnerText) {
       matchXpAwardedRef.current = false;
       return;
     }
     if (config.isSpectator || matchXpAwardedRef.current) return;
     matchXpAwardedRef.current = true;
+    const matchId = activeMatchIdRef.current || config.matchId || 'local';
+    console.info('[MatchEnd]', {
+      game: 'ludo',
+      roomCode: config.roomCode || 'offline',
+      matchId,
+      winner: state.winnerText,
+      endReason: 'all_tokens_home',
+    });
     let won = config.mode === 'local';
     if (!won) {
       const mySeatIdx = config.mode === 'ai' ? 0 : (config.localPlayerIndex ?? 0);
@@ -229,7 +288,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
     awardMatchXp({
       gameId: 'ludo',
       won,
-      matchKey: `ludo-${config.roomCode || 'local'}-${state.turnId}-${state.winnerText}`,
+      matchKey: `ludo-${config.roomCode || 'local'}-${matchId}-${state.turnId}-${state.winnerText}`,
     });
     if (won && config.mode === 'online' && config.tournamentCode && config.tournamentMatchId) {
       void reportTournamentMatchWinner({
@@ -239,6 +298,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
       });
     }
   }, [
+    isRoomSynced,
     state.winnerText,
     state.turnId,
     state.activeSeats,
@@ -246,6 +306,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
     state.tokens,
     config.mode,
     config.roomCode,
+    config.matchId,
     config.localPlayerIndex,
     config.isSpectator,
     config.tournamentCode,
@@ -341,11 +402,27 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
   }, [config.mode, config.difficulty, state, rolling, animatingToken, handleRollDice, runTokenMoveWithHop]);
 
   const handleRestart = (nextVar: LudoVariant = variant) => {
-    const fresh = createInitialLudoState(nextVar, config.playerNames);
+    const nextMatchId =
+      config.mode === 'online' ? generateMatchId() : activeMatchIdRef.current || undefined;
+    if (nextMatchId) activeMatchIdRef.current = nextMatchId;
+    const fresh: LudoState = {
+      ...createInitialLudoState(nextVar, config.playerNames),
+      turnId: config.mode === 'online' ? Math.max(1, stateRef.current.turnId + 1) : 0,
+      ...(nextMatchId ? { matchId: nextMatchId } : {}),
+    };
     setAnimatingToken(null);
     setSafeStarBurst(null);
     setState(fresh);
-    syncOnline(fresh);
+    if (config.mode === 'online' && config.roomCode && !config.isSpectator) {
+      void updateRoomState(config.roomCode, {
+        gameState: fresh,
+        status: 'playing',
+        ...(nextMatchId ? { matchId: nextMatchId } : {}),
+        winner: null,
+        endReason: null,
+        turnStartedAt: Date.now(),
+      });
+    }
   };
 
   // Resolve Active Board Theme + Calibrated 15x15 Grid Inset
@@ -579,7 +656,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
       title="Ludo Club"
       config={config}
       statusBanner={state.lastMessage}
-      victoryActive={Boolean(state.winnerText)}
+      victoryActive={isRoomSynced && Boolean(state.winnerText)}
       onExit={onExit}
       onRestart={() => handleRestart(variant)}
       headerRightExtra={
@@ -1239,7 +1316,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
       )}
 
       {/* Winner Modal */}
-      {state.winnerText && (
+      {isRoomSynced && state.winnerText && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
           <div className="glass-panel rounded-2xl w-full max-w-sm p-6 text-center space-y-4">
             <Trophy className="w-12 h-12 text-amber-300 mx-auto" />

@@ -12,6 +12,7 @@ import {
 import {
   ensureRealtimeBackendConnected,
   extractRoomCodeInput,
+  generateMatchId,
   generateRoomCode,
   getFirebaseDb,
   getOrCreatePlayerId,
@@ -135,6 +136,7 @@ async function provisionBracketMatchRoom(
     },
   };
 
+  const matchId = generateMatchId();
   const meta = {
     code: roomCode,
     gameId: tournament.gameId,
@@ -142,6 +144,9 @@ async function provisionBracketMatchRoom(
     hostId: p0.id,
     maxPlayers: 2,
     status: 'playing' as const,
+    matchId,
+    winner: null,
+    endReason: null,
     gameConfig,
     rematchCount: 0,
     createdAt: now,
@@ -170,6 +175,9 @@ async function provisionBracketMatchRoom(
     hostId: p0.id,
     maxPlayers: 2,
     status: 'playing',
+    matchId,
+    winner: null,
+    endReason: null,
     meta,
     players,
     gameConfig,

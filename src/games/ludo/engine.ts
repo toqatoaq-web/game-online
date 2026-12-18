@@ -55,6 +55,7 @@ export interface LudoState {
   winnerText: string | null;
   lastMessage: string;
   turnId: number;
+  matchId?: string;
 }
 
 export function createInitialLudoState(

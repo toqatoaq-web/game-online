@@ -6,7 +6,7 @@ import { TableCustomizerPopover } from '../../components/TableCustomizerPopover'
 import { useElementSize } from '../../hooks/useElementSize';
 import { useCosmeticsPreferences, WOVEN_BAIZE_GRAIN_CSS } from '../../services/cosmeticsService';
 import { soundEngine } from '../../utils/soundEngine';
-import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { generateMatchId, getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
 import { awardMatchXp } from '../../services/playerProfileService';
 import {
@@ -148,7 +148,13 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       ? state.currentPlayer
       : 0;
 
+  const [isRoomSynced, setIsRoomSynced] = useState<boolean>(config.mode !== 'online');
+  const isRoomSyncedRef = useRef<boolean>(config.mode !== 'online');
+  isRoomSyncedRef.current = isRoomSynced;
+  const activeMatchIdRef = useRef<string | null>(config.matchId || null);
+
   const isHumanTurn =
+    isRoomSynced &&
     !config.isSpectator &&
     state.roundWinner === null &&
     state.matchWinner === null &&
@@ -160,24 +166,41 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
     async (next: DominoState) => {
       if (config.isSpectator) return;
       if (config.mode === 'online' && config.roomCode) {
+        const matchId = activeMatchIdRef.current || config.matchId || undefined;
+        const payload: DominoState = matchId ? { ...next, matchId } : next;
         await updateRoomState(config.roomCode, {
-          gameState: next,
-          status: next.matchWinner !== null ? 'finished' : 'playing',
+          gameState: payload,
+          status: payload.matchWinner !== null ? 'finished' : 'playing',
+          ...(matchId ? { matchId } : {}),
+          ...(payload.matchWinner !== null
+            ? {
+                winner: payload.matchWinner,
+                endReason: payload.lastMessage || 'target_score',
+              }
+            : {}),
           turnStartedAt: Date.now(),
         });
       }
     },
-    [config.mode, config.roomCode, config.isSpectator]
+    [config.mode, config.roomCode, config.isSpectator, config.matchId]
   );
 
   const matchXpAwardedRef = useRef(false);
   useEffect(() => {
-    if (state.matchWinner === null) {
+    if (!isRoomSynced || state.matchWinner === null) {
       matchXpAwardedRef.current = false;
       return;
     }
     if (config.isSpectator || matchXpAwardedRef.current) return;
     matchXpAwardedRef.current = true;
+    const matchId = activeMatchIdRef.current || config.matchId || 'local';
+    console.info('[MatchEnd]', {
+      game: 'domino',
+      roomCode: config.roomCode || 'offline',
+      matchId,
+      winner: state.matchWinner,
+      endReason: state.lastMessage || 'target_score',
+    });
     const won =
       config.mode === 'local' ||
       (config.mode === 'ai' && state.matchWinner === 0) ||
@@ -185,7 +208,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
     awardMatchXp({
       gameId: 'domino',
       won,
-      matchKey: `domino-${config.roomCode || 'local'}-${state.roundNumber}-${state.turnId}-${state.matchWinner}`,
+      matchKey: `domino-${config.roomCode || 'local'}-${matchId}-${state.roundNumber}-${state.turnId}-${state.matchWinner}`,
     });
     if (won && config.mode === 'online' && config.tournamentCode && config.tournamentMatchId) {
       void reportTournamentMatchWinner({
@@ -195,11 +218,14 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       });
     }
   }, [
+    isRoomSynced,
     state.matchWinner,
+    state.lastMessage,
     state.roundNumber,
     state.turnId,
     config.mode,
     config.roomCode,
+    config.matchId,
     config.localPlayerIndex,
     config.isSpectator,
     config.tournamentCode,
@@ -210,31 +236,81 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
   useEffect(() => {
     if (config.mode !== 'online' || !config.roomCode) return;
     spectatorHydratedRef.current = false;
+    isRoomSyncedRef.current = false;
+    setIsRoomSynced(false);
     const unsub = subscribeToRoom<DominoState>(config.roomCode, (room: RoomData<DominoState> | null) => {
       if (!room) return;
-      if (!room.gameState && config.isHost && !config.isSpectator) {
-        const seeded = { ...stateRef.current, turnId: Math.max(1, stateRef.current.turnId) };
+      const targetMatchId = room.matchId || activeMatchIdRef.current || config.matchId || null;
+      if (targetMatchId) activeMatchIdRef.current = targetMatchId;
+
+      if (
+        !isRoomSyncedRef.current &&
+        room.status !== 'playing' &&
+        !(config.isSpectator && room.status === 'finished' && room.gameState)
+      ) {
+        return;
+      }
+
+      const incoming = room.gameState;
+      const incomingMatchId = incoming?.matchId;
+      const hasStaleOrMissingState =
+        !incoming || (Boolean(targetMatchId) && incomingMatchId !== targetMatchId);
+
+      if (
+        hasStaleOrMissingState &&
+        room.status === 'playing' &&
+        config.isHost &&
+        !config.isSpectator
+      ) {
+        const seeded: DominoState = {
+          ...createDominoRound(ruleset, targetScore, [0, 0], 1, 0, 1, config.playerNames),
+          ...(targetMatchId ? { matchId: targetMatchId } : {}),
+        };
+        isRoomSyncedRef.current = true;
+        setIsRoomSynced(true);
         setState(seeded);
         updateRoomState(config.roomCode!, {
           gameState: seeded,
           status: 'playing',
+          ...(targetMatchId ? { matchId: targetMatchId } : {}),
+          winner: null,
+          endReason: null,
           turnStartedAt: Date.now(),
         });
         return;
       }
+
+      if (!incoming) return;
+      if (targetMatchId && incomingMatchId !== targetMatchId) return;
+
+      const needsInitialSync = !isRoomSyncedRef.current;
       const needsSpectatorInit = Boolean(config.isSpectator && !spectatorHydratedRef.current);
-      if (room.gameState && (needsSpectatorInit || room.gameState.turnId > stateRef.current.turnId)) {
+      if (needsInitialSync || needsSpectatorInit || incoming.turnId > stateRef.current.turnId) {
         spectatorHydratedRef.current = true;
-        const g0 = room.gameState.scores[0] - stateRef.current.scores[0];
-        const g1 = room.gameState.scores[1] - stateRef.current.scores[1];
-        if (g0 > 0) spawnScorePopup(g0, 0);
-        if (g1 > 0) spawnScorePopup(g1, 1);
-        setState(room.gameState);
+        isRoomSyncedRef.current = true;
+        setIsRoomSynced(true);
+        if (!needsInitialSync) {
+          const g0 = incoming.scores[0] - stateRef.current.scores[0];
+          const g1 = incoming.scores[1] - stateRef.current.scores[1];
+          if (g0 > 0) spawnScorePopup(g0, 0);
+          if (g1 > 0) spawnScorePopup(g1, 1);
+        }
+        setState(incoming);
         setSelectedTileIdx(null);
       }
     });
     return () => unsub();
-  }, [config.mode, config.roomCode, config.isHost, config.isSpectator, spawnScorePopup]);
+  }, [
+    config.mode,
+    config.roomCode,
+    config.isHost,
+    config.isSpectator,
+    config.matchId,
+    config.playerNames,
+    ruleset,
+    targetScore,
+    spawnScorePopup,
+  ]);
 
   const snakeLayout = useMemo(
     () => computeSnakeLayout(state.chain, boxW, boxH),
@@ -366,18 +442,33 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
   };
 
   const handleRestartMatch = () => {
-    const fresh = createDominoRound(
-      ruleset,
-      targetScore,
-      [0, 0],
-      1,
-      0,
-      state.turnId + 1,
-      config.playerNames
-    );
+    const nextMatchId =
+      config.mode === 'online' ? generateMatchId() : activeMatchIdRef.current || undefined;
+    if (nextMatchId) activeMatchIdRef.current = nextMatchId;
+    const fresh: DominoState = {
+      ...createDominoRound(
+        ruleset,
+        targetScore,
+        [0, 0],
+        1,
+        0,
+        config.mode === 'online' ? Math.max(1, stateRef.current.turnId + 1) : state.turnId + 1,
+        config.playerNames
+      ),
+      ...(nextMatchId ? { matchId: nextMatchId } : {}),
+    };
     setSelectedTileIdx(null);
     setState(fresh);
-    syncOnline(fresh);
+    if (config.mode === 'online' && config.roomCode && !config.isSpectator) {
+      void updateRoomState(config.roomCode, {
+        gameState: fresh,
+        status: 'playing',
+        ...(nextMatchId ? { matchId: nextMatchId } : {}),
+        winner: null,
+        endReason: null,
+        turnStartedAt: Date.now(),
+      });
+    }
   };
 
   const openEndSum = computeAllFivesOpenSum(state.chain);
@@ -389,7 +480,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       title="Dominoes"
       config={config}
       statusBanner={state.lastMessage}
-      victoryActive={state.roundWinner !== null || state.matchWinner !== null}
+      victoryActive={isRoomSynced && (state.roundWinner !== null || state.matchWinner !== null)}
       onExit={onExit}
       onRestart={handleRestartMatch}
       headerRightExtra={
@@ -636,7 +727,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       )}
 
       {/* Round / Match Winner Modal */}
-      {state.roundWinner !== null && (
+      {isRoomSynced && state.roundWinner !== null && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
           <div className="glass-panel rounded-2xl w-full max-w-sm p-6 text-center space-y-4">
             <Trophy className="w-12 h-12 text-amber-300 mx-auto" />

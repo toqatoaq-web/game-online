@@ -13,7 +13,7 @@ import { GameShell } from '../../components/GameShell';
 import { TableCustomizerPopover } from '../../components/TableCustomizerPopover';
 import { useCosmeticsPreferences, WOVEN_BAIZE_GRAIN_CSS } from '../../services/cosmeticsService';
 import { soundEngine } from '../../utils/soundEngine';
-import { getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { generateMatchId, getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
 import {
   awardMatchXp,
@@ -89,9 +89,16 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
     createKoutchinaGame(initialMode, config.playerNames, config.playerCount)
   );
 
+  const stateRef = useRef<KoutchinaState>(state);
+  stateRef.current = state;
   const turnIdRef = useRef<number>(state.turnId);
   turnIdRef.current = state.turnId;
   const lastPopupIdRef = useRef<number>(0);
+
+  const [isRoomSynced, setIsRoomSynced] = useState<boolean>(config.mode !== 'online');
+  const isRoomSyncedRef = useRef<boolean>(config.mode !== 'online');
+  isRoomSyncedRef.current = isRoomSynced;
+  const activeMatchIdRef = useRef<string | null>(config.matchId || null);
 
   // In online mode with 2 players playing Estimation, seats 2 & 3 are AI controlled by host
   const humanSeatsCount = config.mode === 'online' ? config.playerCount : config.mode === 'local' ? config.playerCount : 1;
@@ -106,6 +113,7 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
   };
 
   const canActLocally =
+    isRoomSynced &&
     !config.isSpectator &&
     state.phase !== 'gameover' &&
     (config.mode === 'online'
@@ -116,11 +124,20 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
   const syncOnline = (nextState: KoutchinaState) => {
     if (config.isSpectator) return;
     if (config.mode !== 'online' || !config.roomCode) return;
+    const matchId = activeMatchIdRef.current || config.matchId || undefined;
+    const payload: KoutchinaState = matchId ? { ...nextState, matchId } : nextState;
     updateRoomState(config.roomCode, {
-      gameState: nextState,
+      gameState: payload,
       turnStartedAt: Date.now(),
-      status: nextState.phase === 'gameover' ? 'finished' : 'playing',
-      lastAction: nextState.lastAction,
+      status: payload.phase === 'gameover' ? 'finished' : 'playing',
+      ...(matchId ? { matchId } : {}),
+      ...(payload.phase === 'gameover'
+        ? {
+            winner: payload.winnerSeats?.[0] ?? null,
+            endReason: payload.winnerText || 'gameover',
+          }
+        : {}),
+      lastAction: payload.lastAction,
     });
   };
 
@@ -158,29 +175,74 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
   useEffect(() => {
     if (config.mode !== 'online' || !config.roomCode) return;
     spectatorHydratedRef.current = false;
-    if (config.isHost && !config.isSpectator) {
-      const fresh = createKoutchinaGame(
-        config.koutchinaMode || 'basra',
-        config.playerNames,
-        config.playerCount
-      );
-      setState(fresh);
-      updateRoomState(config.roomCode, {
-        gameState: fresh,
-        turnStartedAt: Date.now(),
-        status: 'playing',
-        lastAction: fresh.lastAction,
-      });
-    }
+    isRoomSyncedRef.current = false;
+    setIsRoomSynced(false);
 
     const unsub = subscribeToRoom<KoutchinaState>(
       config.roomCode,
       (room: RoomData<KoutchinaState> | null) => {
-        if (!room?.gameState) return;
+        if (!room) return;
+        const targetMatchId = room.matchId || activeMatchIdRef.current || config.matchId || null;
+        if (targetMatchId) activeMatchIdRef.current = targetMatchId;
+
+        if (
+          !isRoomSyncedRef.current &&
+          room.status !== 'playing' &&
+          !(config.isSpectator && room.status === 'finished' && room.gameState)
+        ) {
+          return;
+        }
+
         const incoming = room.gameState;
+        const incomingMatchId = incoming?.matchId;
+        const hasStaleOrMissingState =
+          !incoming || (Boolean(targetMatchId) && incomingMatchId !== targetMatchId);
+
+        if (
+          hasStaleOrMissingState &&
+          room.status === 'playing' &&
+          config.isHost &&
+          !config.isSpectator
+        ) {
+          const fresh: KoutchinaState = {
+            ...createKoutchinaGame(
+              config.koutchinaMode || 'basra',
+              config.playerNames,
+              config.playerCount
+            ),
+            turnId: 1,
+            ...(targetMatchId ? { matchId: targetMatchId } : {}),
+          };
+          isRoomSyncedRef.current = true;
+          setIsRoomSynced(true);
+          setState(fresh);
+          setSelectedKomyIds([]);
+          updateRoomState(config.roomCode!, {
+            gameState: fresh,
+            turnStartedAt: Date.now(),
+            status: 'playing',
+            ...(targetMatchId ? { matchId: targetMatchId } : {}),
+            winner: null,
+            endReason: null,
+            lastAction: fresh.lastAction,
+          });
+          return;
+        }
+
+        if (!incoming) return;
+        if (targetMatchId && incomingMatchId !== targetMatchId) return;
+
+        const needsInitialSync = !isRoomSyncedRef.current;
         const needsSpectatorInit = Boolean(config.isSpectator && !spectatorHydratedRef.current);
-        if (needsSpectatorInit || incoming.turnId > turnIdRef.current || incoming.mode !== state.mode) {
+        if (
+          needsInitialSync ||
+          needsSpectatorInit ||
+          incoming.turnId > turnIdRef.current ||
+          incoming.mode !== stateRef.current.mode
+        ) {
           spectatorHydratedRef.current = true;
+          isRoomSyncedRef.current = true;
+          setIsRoomSynced(true);
           soundEngine.cardFlick();
           setState(incoming);
           setSelectedKomyIds([]);
@@ -189,7 +251,7 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
     );
     return () => unsub();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config.mode, config.roomCode, config.isHost, config.isSpectator]);
+  }, [config.mode, config.roomCode, config.isHost, config.isSpectator, config.matchId]);
 
   // Basra celebratory popup toast
   useEffect(() => {
@@ -204,7 +266,7 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
 
   // AI Turn Loop (handles AI opponents in Solo AI mode and extra AI seats in Estimation)
   useEffect(() => {
-    if (config.isSpectator || state.phase === 'gameover') return;
+    if (!isRoomSynced || config.isSpectator || state.phase === 'gameover') return;
     if (isSeatHuman(state.currentSeat)) return;
     if (config.mode === 'online' && !config.isHost) return;
 
@@ -219,17 +281,25 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
 
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state, config.mode, config.difficulty, config.isHost, config.isSpectator]);
+  }, [isRoomSynced, state, config.mode, config.difficulty, config.isHost, config.isSpectator]);
 
   // Award XP on match completion
   const matchXpRef = useRef(false);
   useEffect(() => {
-    if (state.phase !== 'gameover') {
+    if (!isRoomSynced || state.phase !== 'gameover') {
       matchXpRef.current = false;
       return;
     }
     if (config.isSpectator || matchXpRef.current) return;
     matchXpRef.current = true;
+    const matchId = activeMatchIdRef.current || config.matchId || 'local';
+    console.info('[MatchEnd]', {
+      game: 'koutchina',
+      roomCode: config.roomCode || 'offline',
+      matchId,
+      winner: state.winnerSeats,
+      endReason: state.winnerText || 'gameover',
+    });
     soundEngine.winFanfare();
     const localIdx = config.mode === 'online' ? config.localPlayerIndex ?? 0 : 0;
     const won =
@@ -237,7 +307,7 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
     awardMatchXp({
       gameId: 'koutchina',
       won,
-      matchKey: `koutchina-${config.roomCode || 'local'}-${state.mode}-${state.turnId}`,
+      matchKey: `koutchina-${config.roomCode || 'local'}-${matchId}-${state.mode}-${state.turnId}`,
     });
     if (won && config.mode === 'online' && config.tournamentCode && config.tournamentMatchId) {
       void reportTournamentMatchWinner({
@@ -247,13 +317,16 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
       });
     }
   }, [
+    isRoomSynced,
     state.phase,
     state.winnerSeats,
+    state.winnerText,
     state.mode,
     state.turnId,
     config.mode,
     config.localPlayerIndex,
     config.roomCode,
+    config.matchId,
     config.isSpectator,
     config.tournamentCode,
     config.tournamentMatchId,
@@ -261,12 +334,29 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
 
   const handleRestart = (targetMode: KoutchinaMode = state.mode) => {
     soundEngine.cardFlick();
-    const fresh = createKoutchinaGame(targetMode, config.playerNames, config.playerCount);
+    const nextMatchId =
+      config.mode === 'online' ? generateMatchId() : activeMatchIdRef.current || undefined;
+    if (nextMatchId) activeMatchIdRef.current = nextMatchId;
+    const fresh: KoutchinaState = {
+      ...createKoutchinaGame(targetMode, config.playerNames, config.playerCount),
+      turnId: config.mode === 'online' ? Math.max(1, stateRef.current.turnId + 1) : 0,
+      ...(nextMatchId ? { matchId: nextMatchId } : {}),
+    };
     setPassShieldOpen(false);
     setSelectedKomyIds([]);
     setShowModeModal(false);
     setState(fresh);
-    syncOnline(fresh);
+    if (config.mode === 'online' && config.roomCode && !config.isSpectator) {
+      updateRoomState(config.roomCode, {
+        gameState: fresh,
+        turnStartedAt: Date.now(),
+        status: 'playing',
+        ...(nextMatchId ? { matchId: nextMatchId } : {}),
+        winner: null,
+        endReason: null,
+        lastAction: fresh.lastAction,
+      });
+    }
   };
 
   const activeTheme = useMemo(() => getDeckTheme(deckId), [deckId]);
@@ -362,7 +452,7 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
       title={`كوتشينة · ${modeMeta.titleAr}`}
       config={config}
       statusBanner={state.lastAction}
-      victoryActive={state.phase === 'gameover'}
+      victoryActive={isRoomSynced && state.phase === 'gameover'}
       onExit={onExit}
       onRestart={() => handleRestart(state.mode)}
       headerRightExtra={headerExtra}

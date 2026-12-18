@@ -138,11 +138,14 @@ export const GameShell: React.FC<Props> = ({
   } | null>(null);
   const [voicePeers, setVoicePeers] = useState<Record<string, VoicePeerState>>({});
   const [showTournamentBracket, setShowTournamentBracket] = useState(false);
+  const [isRoomSynced, setIsRoomSynced] = useState<boolean>(config.mode !== 'online');
 
   const rematchEpochRef = useRef<number>(0);
   const rematchTriggeredRef = useRef<boolean>(false);
   const prevTurnKeyRef = useRef<string | null>(null);
   const recordedOpponentsRef = useRef<boolean>(false);
+  const activeMatchIdRef = useRef<string | null>(config.matchId || null);
+  const isRoomSyncedRef = useRef<boolean>(config.mode !== 'online');
 
   const isCssRotated = landscapeMode && isPortraitViewport;
 
@@ -272,14 +275,40 @@ export const GameShell: React.FC<Props> = ({
   useEffect(() => {
     if (config.mode !== 'online' || !config.roomCode) return;
     const roomCode = config.roomCode;
+    isRoomSyncedRef.current = false;
+    setIsRoomSynced(false);
+    activeMatchIdRef.current = config.matchId || null;
 
     const unsub = subscribeToRoom(roomCode, (data) => {
       setRoom(data);
       if (!data) return;
 
-      if (data.status !== 'finished') {
+      if (data.status === 'playing') {
+        if (data.matchId && data.matchId !== activeMatchIdRef.current) {
+          activeMatchIdRef.current = data.matchId;
+        }
+        if (data.gameState !== null || !isRoomSyncedRef.current) {
+          // Mark room synced once live playing snapshot arrives (and matchId aligns if provided)
+          const matchesExpected =
+            !config.matchId || !data.matchId || data.matchId === config.matchId;
+          if (matchesExpected && (data.gameState !== null || data.matchId)) {
+            isRoomSyncedRef.current = true;
+            setIsRoomSynced(true);
+          }
+        }
         setRematchDismissed(false);
         rematchTriggeredRef.current = false;
+      } else if (data.status !== 'finished') {
+        setRematchDismissed(false);
+        rematchTriggeredRef.current = false;
+      } else if (
+        config.isSpectator &&
+        data.status === 'finished' &&
+        data.gameState !== null &&
+        !isRoomSyncedRef.current
+      ) {
+        isRoomSyncedRef.current = true;
+        setIsRoomSynced(true);
       }
 
       const epoch = data.rematchCount || 0;
@@ -317,7 +346,7 @@ export const GameShell: React.FC<Props> = ({
       unsubVoice();
       clearInterval(hb);
     };
-  }, [config.mode, config.roomCode, config.isSpectator, onOnlineRematch]);
+  }, [config.mode, config.roomCode, config.matchId, config.isSpectator, onOnlineRematch]);
 
   // Record Recent Opponents locally in online non-spectator matches
   useEffect(() => {
@@ -345,14 +374,14 @@ export const GameShell: React.FC<Props> = ({
 
   // Trigger Rematch automatically when all seated players vote Rematch
   useEffect(() => {
-    if (config.mode !== 'online' || !config.roomCode || !room) return;
+    if (config.mode !== 'online' || !config.roomCode || !room || !isRoomSynced) return;
     if (room.status !== 'finished' || !config.isHost || rematchTriggeredRef.current) return;
     const players = Object.values(room.players || {});
     if (players.length >= 2 && players.every((p) => p.wantsRematch)) {
       rematchTriggeredRef.current = true;
       resetRoomForRematch(config.roomCode);
     }
-  }, [config.mode, config.roomCode, config.isHost, room]);
+  }, [config.mode, config.roomCode, config.isHost, isRoomSynced, room]);
 
   useEffect(() => {
     if (!latestBubble) return;
@@ -689,7 +718,13 @@ export const GameShell: React.FC<Props> = ({
                   <span>{turnSecLeft}s</span>
                 </div>
               )}
-              {room.status === 'finished' && rematchDismissed && !config.isSpectator && (
+              {isRoomSynced &&
+                room.status === 'finished' &&
+                (!activeMatchIdRef.current ||
+                  !room.matchId ||
+                  room.matchId === activeMatchIdRef.current) &&
+                rematchDismissed &&
+                !config.isSpectator && (
                 <button
                   type="button"
                   onClick={() => setRematchDismissed(false)}
@@ -719,7 +754,7 @@ export const GameShell: React.FC<Props> = ({
         />
 
         {/* 60 FPS Victory Particle Celebration Canvas Overlay */}
-        <VictoryCelebrationCanvas active={Boolean(victoryActive)} />
+        <VictoryCelebrationCanvas active={isRoomSynced && Boolean(victoryActive)} />
 
         {/* Exit Match Confirmation Modal */}
         {showExitConfirm && (
@@ -775,11 +810,15 @@ export const GameShell: React.FC<Props> = ({
           />
         )}
 
-        {/* Rematch Voting Modal at Match End (hidden for spectators) */}
+        {/* Rematch Voting Modal at Match End (hidden for spectators or before room sync) */}
         {config.mode === 'online' &&
           config.roomCode &&
           !config.isSpectator &&
+          isRoomSynced &&
           room?.status === 'finished' &&
+          (!activeMatchIdRef.current ||
+            !room.matchId ||
+            room.matchId === activeMatchIdRef.current) &&
           !rematchDismissed && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
             <div className="glass-panel rounded-2xl w-full max-w-sm p-5 space-y-4">

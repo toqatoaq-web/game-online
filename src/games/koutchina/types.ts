@@ -156,4 +156,5 @@ export interface KoutchinaState {
   trenteEtUn?: TrenteEtUnSubState;
   komy?: KomySubState;
   estimation?: EstimationSubState;
+  matchId?: string;
 }

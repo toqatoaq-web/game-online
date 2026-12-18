@@ -77,6 +77,7 @@ export interface PoolMatchState {
   lastMessage: string;
   calledPocket: number | null; // 0..5 for 8-ball pocket call
   turnId: number;
+  matchId?: string;
 }
 
 export interface PoolCareerStats {

@@ -31,6 +31,7 @@ import {
   cleanupExpiredRooms,
   createRoom,
   extractRoomCodeInput,
+  generateMatchId,
   generateRoomCode,
   getOrCreatePlayerId,
   isFirebaseConfigured,
@@ -200,6 +201,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
           chessTimeControl: updated.gameConfig?.chessTimeControl || cfg.chessTimeControl,
           koutchinaMode: updated.gameConfig?.koutchinaMode || cfg.koutchinaMode,
           roomCode: updated.code,
+          matchId: updated.matchId,
           localPlayerIndex: me ? me.seatIndex : cfg.localSeatIndex,
           isHost: updated.hostId === myId,
         });
@@ -363,6 +365,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
         chessTimeControl: res.room.gameConfig?.chessTimeControl || chessTimeControl,
         koutchinaMode: res.room.gameConfig?.koutchinaMode || koutchinaMode,
         roomCode: res.room.code,
+        matchId: res.room.matchId,
         localPlayerIndex: 0,
         isHost: false,
         isSpectator: true,
@@ -424,8 +427,13 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
     soundEngine.uiClick();
     setRoomError('');
     try {
+      const matchId = generateMatchId();
       await updateRoomState(activeRoom.code, {
         status: 'playing',
+        matchId,
+        gameState: null,
+        winner: null,
+        endReason: null,
         turnStartedAt: Date.now(),
         lastAction: 'Match started',
       });

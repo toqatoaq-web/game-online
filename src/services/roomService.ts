@@ -410,6 +410,10 @@ export function hashRoomPassword(pwd: string): string {
 }
 const hashPassword = hashRoomPassword;
 
+export function generateMatchId(): string {
+  return `m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
 interface RawRtdbRoom<TState = unknown> {
   meta?: RoomMeta;
   players?: Record<string, RoomPlayer>;
@@ -426,6 +430,9 @@ interface RawRtdbRoom<TState = unknown> {
   hostId?: string;
   maxPlayers?: number;
   status?: 'waiting' | 'playing' | 'finished';
+  matchId?: string;
+  winner?: number | string | null;
+  endReason?: string | null;
   gameConfig?: Partial<GameLaunchConfig>;
   turnStartedAt?: number;
   reactions?: RoomReaction[];
@@ -459,12 +466,18 @@ function normalizeRoomData<TState = unknown>(
     hostId: raw.hostId || '',
     maxPlayers: raw.maxPlayers || 2,
     status: raw.status || 'waiting',
+    ...(raw.matchId ? { matchId: raw.matchId } : {}),
+    winner: raw.winner ?? null,
+    endReason: raw.endReason ?? null,
     gameConfig: raw.gameConfig || {},
     rematchCount: raw.rematchCount || 0,
     createdAt: raw.createdAt || Date.now(),
     updatedAt: raw.updatedAt || Date.now(),
   };
 
+  const resolvedMatchId = meta.matchId ?? raw.matchId;
+  const resolvedWinner = meta.winner !== undefined ? meta.winner : raw.winner ?? null;
+  const resolvedEndReason = meta.endReason !== undefined ? meta.endReason : raw.endReason ?? null;
   const reactions = toReactionArray(raw.chatReactions ?? raw.reactions);
   const socialEvents = toSocialArray(raw.socialEvents);
   const turnTs = raw.turnTimestamp ?? raw.turnStartedAt ?? meta.updatedAt;
@@ -477,7 +490,15 @@ function normalizeRoomData<TState = unknown>(
     hostId: meta.hostId,
     maxPlayers: meta.maxPlayers,
     status: meta.status,
-    meta,
+    ...(resolvedMatchId ? { matchId: resolvedMatchId } : {}),
+    winner: resolvedWinner,
+    endReason: resolvedEndReason,
+    meta: {
+      ...meta,
+      ...(resolvedMatchId ? { matchId: resolvedMatchId } : {}),
+      winner: resolvedWinner,
+      endReason: resolvedEndReason,
+    },
     players: raw.players || {},
     gameConfig: meta.gameConfig || {},
     gameState: raw.gameState ?? null,
@@ -494,7 +515,7 @@ function normalizeRoomData<TState = unknown>(
 }
 
 function toRtdbPayload<TState>(room: RoomData<TState>): RawRtdbRoom<TState> {
-  const meta: RoomMeta = room.meta ?? {
+  const baseMeta = room.meta ?? {
     code: room.code,
     gameId: room.gameId,
     hasPassword: room.hasPassword,
@@ -502,10 +523,19 @@ function toRtdbPayload<TState>(room: RoomData<TState>): RawRtdbRoom<TState> {
     hostId: room.hostId,
     maxPlayers: room.maxPlayers,
     status: room.status,
+    ...(room.matchId ? { matchId: room.matchId } : {}),
+    winner: room.winner ?? null,
+    endReason: room.endReason ?? null,
     gameConfig: room.gameConfig,
     rematchCount: room.rematchCount || 0,
     createdAt: room.createdAt,
     updatedAt: room.updatedAt,
+  };
+  const meta: RoomMeta = {
+    ...baseMeta,
+    ...(baseMeta.matchId || room.matchId ? { matchId: baseMeta.matchId || room.matchId } : {}),
+    winner: baseMeta.winner !== undefined ? baseMeta.winner : room.winner ?? null,
+    endReason: baseMeta.endReason !== undefined ? baseMeta.endReason : room.endReason ?? null,
   };
 
   return {
@@ -727,6 +757,8 @@ export async function createRoom(
     ...(params.titleLabel ? { titleLabel: params.titleLabel } : {}),
   };
 
+  const matchId = generateMatchId();
+
   const meta: RoomMeta = {
     code,
     gameId: params.gameId,
@@ -735,6 +767,9 @@ export async function createRoom(
     hostId,
     maxPlayers: params.maxPlayers,
     status: 'waiting',
+    matchId,
+    winner: null,
+    endReason: null,
     gameConfig: params.gameConfig,
     rematchCount: 0,
     createdAt: now,
@@ -749,6 +784,9 @@ export async function createRoom(
     hostId,
     maxPlayers: params.maxPlayers,
     status: 'waiting',
+    matchId,
+    winner: null,
+    endReason: null,
     meta,
     players: { [hostId]: hostPlayer },
     gameConfig: params.gameConfig,
@@ -981,7 +1019,10 @@ export async function joinRoom(params: {
 export async function updateRoomState<TState>(
   code: string,
   patch: Partial<
-    Pick<RoomData<TState>, 'status' | 'gameState' | 'turnStartedAt' | 'gameConfig' | 'lastAction'>
+    Pick<
+      RoomData<TState>,
+      'status' | 'gameState' | 'turnStartedAt' | 'gameConfig' | 'lastAction' | 'matchId' | 'winner' | 'endReason'
+    >
   >
 ): Promise<void> {
   const cleanCode = code.trim().toUpperCase();
@@ -992,6 +1033,9 @@ export async function updateRoomState<TState>(
     const metaUpdates: Record<string, unknown> = { updatedAt: now };
 
     if (patch.status !== undefined) metaUpdates.status = patch.status;
+    if (patch.matchId !== undefined) metaUpdates.matchId = patch.matchId;
+    if (patch.winner !== undefined) metaUpdates.winner = patch.winner;
+    if (patch.endReason !== undefined) metaUpdates.endReason = patch.endReason;
     if (patch.gameConfig !== undefined) metaUpdates.gameConfig = patch.gameConfig;
     if (patch.gameState !== undefined) rootUpdates.gameState = patch.gameState;
     if (patch.turnStartedAt !== undefined) rootUpdates.turnTimestamp = patch.turnStartedAt;
@@ -1016,6 +1060,9 @@ export async function updateRoomState<TState>(
   const current = rooms[cleanCode];
   if (!current) return;
   const nextStatus = patch.status ?? current.status;
+  const nextMatchId = patch.matchId !== undefined ? patch.matchId : current.matchId;
+  const nextWinner = patch.winner !== undefined ? patch.winner : current.winner ?? null;
+  const nextEndReason = patch.endReason !== undefined ? patch.endReason : current.endReason ?? null;
   const nextGameConfig = patch.gameConfig ?? current.gameConfig;
   const nextTurnTs = patch.turnStartedAt ?? current.turnTimestamp ?? current.turnStartedAt;
 
@@ -1023,6 +1070,9 @@ export async function updateRoomState<TState>(
     ...current,
     ...patch,
     status: nextStatus,
+    ...(nextMatchId ? { matchId: nextMatchId } : {}),
+    winner: nextWinner,
+    endReason: nextEndReason,
     gameConfig: nextGameConfig,
     turnStartedAt: nextTurnTs,
     turnTimestamp: nextTurnTs,
@@ -1042,6 +1092,9 @@ export async function updateRoomState<TState>(
         updatedAt: now,
       }),
       status: nextStatus,
+      ...(nextMatchId ? { matchId: nextMatchId } : {}),
+      winner: nextWinner,
+      endReason: nextEndReason,
       gameConfig: nextGameConfig,
       updatedAt: now,
     },
@@ -1257,6 +1310,7 @@ export async function toggleRematchVote(code: string, wantsRematch: boolean): Pr
 export async function resetRoomForRematch(code: string): Promise<void> {
   const cleanCode = code.trim().toUpperCase();
   const now = Date.now();
+  const nextMatchId = generateMatchId();
 
   if (isFirebaseConnected() && firebaseDb) {
     const snap = await get(ref(firebaseDb, `rooms/${cleanCode}`));
@@ -1272,6 +1326,9 @@ export async function resetRoomForRematch(code: string): Promise<void> {
 
     await update(ref(firebaseDb, `rooms/${cleanCode}/meta`), {
       status: 'playing',
+      matchId: nextMatchId,
+      winner: null,
+      endReason: null,
       rematchCount: nextRematchCount,
       updatedAt: now,
     });
@@ -1304,6 +1361,9 @@ export async function resetRoomForRematch(code: string): Promise<void> {
   const updated: RoomData = {
     ...current,
     status: 'playing',
+    matchId: nextMatchId,
+    winner: null,
+    endReason: null,
     players: resetPlayers,
     gameState: null,
     turnStartedAt: now,
@@ -1325,6 +1385,9 @@ export async function resetRoomForRematch(code: string): Promise<void> {
         updatedAt: now,
       }),
       status: 'playing',
+      matchId: nextMatchId,
+      winner: null,
+      endReason: null,
       rematchCount: nextRematchCount,
       updatedAt: now,
     },
@@ -1649,6 +1712,10 @@ export async function findOrWaitQuickMatch(params: {
         if (count >= 2 && liveRoom.status === 'waiting') {
           void updateRoomState(room.code, {
             status: 'playing',
+            matchId: liveRoom.matchId || generateMatchId(),
+            gameState: null,
+            winner: null,
+            endReason: null,
             turnStartedAt: Date.now(),
             lastAction: 'Quick Match started',
           });
@@ -1740,6 +1807,10 @@ export async function findOrWaitQuickMatch(params: {
       if (count >= 2 && liveRoom.status === 'waiting') {
         void updateRoomState(room.code, {
           status: 'playing',
+          matchId: liveRoom.matchId || generateMatchId(),
+          gameState: null,
+          winner: null,
+          endReason: null,
           turnStartedAt: Date.now(),
           lastAction: 'Quick Match started',
         });

@@ -212,6 +212,7 @@ export const ModeSelectorModal: React.FC<Props> = ({
                           chessTimeControl: room.gameConfig?.chessTimeControl || chessTimeControl,
                           koutchinaMode: room.gameConfig?.koutchinaMode || koutchinaMode,
                           roomCode: room.code,
+                          matchId: room.matchId,
                           localPlayerIndex: seatIndex,
                           isHost,
                         });

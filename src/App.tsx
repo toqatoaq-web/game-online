@@ -219,7 +219,7 @@ export default function App() {
       setActiveLaunch(null);
       setRematchEpoch(0);
     };
-    const instanceKey = `${activeLaunch.gameId}-${activeLaunch.roomCode || 'offline'}-${rematchEpoch}`;
+    const instanceKey = `${activeLaunch.gameId}-${activeLaunch.roomCode || 'offline'}-${activeLaunch.matchId || 'm0'}-${rematchEpoch}`;
     const localPlayerName =
       activeLaunch.playerNames[activeLaunch.localPlayerIndex ?? 0] ||
       activeLaunch.playerNames[0] ||
