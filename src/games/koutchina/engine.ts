@@ -387,7 +387,7 @@ export function playBasraCard(
       actionMsg += ` · توزيع الدور ${dealIndex}`;
     } else {
       // End of round: remaining table cards go to lastCapturer
-      if (nextTable.length > 0 && lastCapturer !== null) {
+      if (nextTable.length > 0 && typeof lastCapturer === 'number') {
         nextCaptured[lastCapturer] += nextTable.length;
         nextTable = [];
       }
@@ -637,7 +637,7 @@ export function discard31Card(
   const nextSeat = (seat + 1) % 2;
 
   const instant31 = totals[seat] === 31;
-  const showdownAfterKnock = t.knockerSeat !== null && nextSeat === t.knockerSeat;
+  const showdownAfterKnock = typeof t.knockerSeat === 'number' && nextSeat === t.knockerSeat;
 
   if (instant31 || showdownAfterKnock) {
     const winner =
@@ -684,7 +684,7 @@ export function knock31(state: KoutchinaState, seat: number): KoutchinaState {
     state.phase === 'gameover' ||
     state.currentSeat !== seat ||
     state.trenteEtUn.hasDrawn ||
-    state.trenteEtUn.knockerSeat !== null
+    typeof state.trenteEtUn.knockerSeat === 'number'
   ) {
     return state;
   }
@@ -1234,7 +1234,7 @@ export function stepKoutchinaAI(
 
     if (!t.hasDrawn) {
       if (
-        t.knockerSeat === null &&
+        typeof t.knockerSeat !== 'number' &&
         currentScore >= (difficulty === 'hard' ? 27 : 25)
       ) {
         return knock31(state, seat);

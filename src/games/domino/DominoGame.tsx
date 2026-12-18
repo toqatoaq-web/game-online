@@ -7,6 +7,7 @@ import { useElementSize } from '../../hooks/useElementSize';
 import { useCosmeticsPreferences, WOVEN_BAIZE_GRAIN_CSS } from '../../services/cosmeticsService';
 import { soundEngine } from '../../utils/soundEngine';
 import { generateMatchId, getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { normalizeDominoState } from '../../services/gameStateNormalizer';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
 import { awardMatchXp } from '../../services/playerProfileService';
 import {
@@ -153,11 +154,20 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
   isRoomSyncedRef.current = isRoomSynced;
   const activeMatchIdRef = useRef<string | null>(config.matchId || null);
 
+  const hasRoundWinner = state.roundWinner === 0 || state.roundWinner === 1;
+  const hasMatchWinner = state.matchWinner === 0 || state.matchWinner === 1;
+  const safeChain = Array.isArray(state.chain) ? state.chain : [];
+  const safeBoneyard = Array.isArray(state.boneyard) ? state.boneyard : [];
+  const safeScores: [number, number] = [
+    typeof state.scores?.[0] === 'number' ? state.scores[0] : 0,
+    typeof state.scores?.[1] === 'number' ? state.scores[1] : 0,
+  ];
+
   const isHumanTurn =
     isRoomSynced &&
     !config.isSpectator &&
-    state.roundWinner === null &&
-    state.matchWinner === null &&
+    !hasRoundWinner &&
+    !hasMatchWinner &&
     (config.mode === 'local' ||
       (config.mode === 'ai' && state.currentPlayer === 0) ||
       (config.mode === 'online' && state.currentPlayer === (config.localPlayerIndex ?? 0)));
@@ -168,11 +178,12 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       if (config.mode === 'online' && config.roomCode) {
         const matchId = activeMatchIdRef.current || config.matchId || undefined;
         const payload: DominoState = matchId ? { ...next, matchId } : next;
+        const finished = payload.matchWinner === 0 || payload.matchWinner === 1;
         await updateRoomState(config.roomCode, {
           gameState: payload,
-          status: payload.matchWinner !== null ? 'finished' : 'playing',
+          status: finished ? 'finished' : 'playing',
           ...(matchId ? { matchId } : {}),
-          ...(payload.matchWinner !== null
+          ...(finished
             ? {
                 winner: payload.matchWinner,
                 endReason: payload.lastMessage || 'target_score',
@@ -187,7 +198,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
 
   const matchXpAwardedRef = useRef(false);
   useEffect(() => {
-    if (!isRoomSynced || state.matchWinner === null) {
+    if (!isRoomSynced || (state.matchWinner !== 0 && state.matchWinner !== 1)) {
       matchXpAwardedRef.current = false;
       return;
     }
@@ -251,7 +262,9 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
         return;
       }
 
-      const incoming = room.gameState;
+      const incoming = room.gameState
+        ? normalizeDominoState(room.gameState, config.playerNames)
+        : null;
       const incomingMatchId = incoming?.matchId;
       const hasStaleOrMissingState =
         !incoming || (Boolean(targetMatchId) && incomingMatchId !== targetMatchId);
@@ -290,8 +303,11 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
         isRoomSyncedRef.current = true;
         setIsRoomSynced(true);
         if (!needsInitialSync) {
-          const g0 = incoming.scores[0] - stateRef.current.scores[0];
-          const g1 = incoming.scores[1] - stateRef.current.scores[1];
+          const prevScores = Array.isArray(stateRef.current.scores)
+            ? stateRef.current.scores
+            : [0, 0];
+          const g0 = incoming.scores[0] - (prevScores[0] ?? 0);
+          const g1 = incoming.scores[1] - (prevScores[1] ?? 0);
           if (g0 > 0) spawnScorePopup(g0, 0);
           if (g1 > 0) spawnScorePopup(g1, 1);
         }
@@ -313,22 +329,26 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
   ]);
 
   const snakeLayout = useMemo(
-    () => computeSnakeLayout(state.chain, boxW, boxH),
-    [state.chain, boxW, boxH]
+    () => computeSnakeLayout(safeChain, boxW, boxH),
+    [safeChain, boxW, boxH]
   );
 
-  const viewerHand = state.hands[viewerPlayer];
   const oppPlayer: 0 | 1 = viewerPlayer === 0 ? 1 : 0;
+  const viewerHand = useMemo(
+    () => (Array.isArray(state.hands?.[viewerPlayer]) ? state.hands[viewerPlayer] : []),
+    [state.hands, viewerPlayer]
+  );
+  const oppHand = Array.isArray(state.hands?.[oppPlayer]) ? state.hands[oppPlayer] : [];
 
   const playableByIndex = useMemo(() => {
     if (!isHumanTurn) return new Map<number, ('left' | 'right')[]>();
     const map = new Map<number, ('left' | 'right')[]>();
     viewerHand.forEach((tile, idx) => {
-      const ends = getPlayableEnds(state.chain, tile);
+      const ends = getPlayableEnds(safeChain, tile);
       if (ends.length > 0) map.set(idx, ends);
     });
     return map;
-  }, [isHumanTurn, viewerHand, state.chain]);
+  }, [isHumanTurn, viewerHand, safeChain]);
 
   const selectedPlayableEnds =
     selectedTileIdx !== null ? playableByIndex.get(selectedTileIdx) || [] : [];
@@ -343,11 +363,12 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       if (gained > 0 && ruleset === 'allFives') {
         spawnScorePopup(gained, mover, side);
       }
-      if (next.roundWinner !== null) soundEngine.winFanfare();
+      const nextHasRoundWinner = next.roundWinner === 0 || next.roundWinner === 1;
+      if (nextHasRoundWinner) soundEngine.winFanfare();
       setSelectedTileIdx(null);
       setState(next);
       syncOnline(next);
-      if (config.mode === 'local' && next.roundWinner === null && next.currentPlayer !== prev.currentPlayer) {
+      if (config.mode === 'local' && !nextHasRoundWinner && next.currentPlayer !== prev.currentPlayer) {
         setLocalPassCurtain(true);
       }
     },
@@ -359,7 +380,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
     const ends = playableByIndex.get(idx);
     if (!ends || ends.length === 0) return;
 
-    if (state.chain.length === 0) {
+    if (safeChain.length === 0) {
       handlePlayTileOnEnd(idx, 'right');
       return;
     }
@@ -374,7 +395,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
   };
 
   const handleDraw = () => {
-    if (!isHumanTurn || state.boneyard.length === 0 || ruleset === 'block') return;
+    if (!isHumanTurn || safeBoneyard.length === 0 || ruleset === 'block') return;
     soundEngine.dominoClack();
     const next = drawFromBoneyard(state, config.playerNames);
     setState(next);
@@ -385,11 +406,12 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
     if (!isHumanTurn) return;
     soundEngine.uiClick();
     const next = passDominoTurn(state, config.playerNames);
-    if (next.roundWinner !== null) soundEngine.winFanfare();
+    const nextHasRoundWinner = next.roundWinner === 0 || next.roundWinner === 1;
+    if (nextHasRoundWinner) soundEngine.winFanfare();
     setSelectedTileIdx(null);
     setState(next);
     syncOnline(next);
-    if (config.mode === 'local' && next.roundWinner === null) {
+    if (config.mode === 'local' && !nextHasRoundWinner) {
       setLocalPassCurtain(true);
     }
   };
@@ -397,7 +419,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
   // AI Turn automation
   useEffect(() => {
     if (config.mode !== 'ai') return;
-    if (state.roundWinner !== null || state.matchWinner !== null || state.currentPlayer !== 1) return;
+    if (hasRoundWinner || hasMatchWinner || state.currentPlayer !== 1) return;
 
     const t = setTimeout(() => {
       const prev = stateRef.current;
@@ -409,28 +431,28 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
         if (gained > 0 && ruleset === 'allFives') {
           spawnScorePopup(gained, 1, act.side);
         }
-        if (next.roundWinner !== null) soundEngine.winFanfare();
+        if (next.roundWinner === 0 || next.roundWinner === 1) soundEngine.winFanfare();
         setState(next);
       } else if (act.type === 'draw') {
         soundEngine.dominoClack();
         setState(drawFromBoneyard(prev, config.playerNames));
       } else {
         const next = passDominoTurn(prev, config.playerNames);
-        if (next.roundWinner !== null) soundEngine.winFanfare();
+        if (next.roundWinner === 0 || next.roundWinner === 1) soundEngine.winFanfare();
         setState(next);
       }
     }, 620);
 
     return () => clearTimeout(t);
-  }, [config.mode, config.difficulty, config.playerNames, ruleset, spawnScorePopup, state]);
+  }, [config.mode, config.difficulty, config.playerNames, ruleset, spawnScorePopup, state, hasRoundWinner, hasMatchWinner]);
 
   const handleNextRound = () => {
     soundEngine.uiClick();
-    const starter: 0 | 1 = state.roundWinner ?? 0;
+    const starter: 0 | 1 = state.roundWinner === 1 ? 1 : 0;
     const next = createDominoRound(
       ruleset,
       targetScore,
-      state.scores,
+      safeScores,
       state.roundNumber + 1,
       starter,
       state.turnId + 1,
@@ -471,7 +493,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
     }
   };
 
-  const openEndSum = computeAllFivesOpenSum(state.chain);
+  const openEndSum = computeAllFivesOpenSum(safeChain);
   const canPlayAny = playableByIndex.size > 0;
   const mustDrawOrPass = isHumanTurn && !canPlayAny;
 
@@ -480,7 +502,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       title="Dominoes"
       config={config}
       statusBanner={state.lastMessage}
-      victoryActive={isRoomSynced && (state.roundWinner !== null || state.matchWinner !== null)}
+      victoryActive={isRoomSynced && (hasRoundWinner || hasMatchWinner)}
       onExit={onExit}
       onRestart={handleRestartMatch}
       headerRightExtra={
@@ -506,7 +528,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
               {config.playerNames[viewerPlayer]}
             </div>
             <div className="font-mono-tabular text-xs text-slate-300">
-              Score: <strong className="text-amber-300">{state.scores[viewerPlayer]}</strong> / {targetScore}
+              Score: <strong className="text-amber-300">{safeScores[viewerPlayer]}</strong> / {targetScore}
             </div>
           </div>
 
@@ -521,16 +543,16 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
               {ruleset === 'allFives' ? `Open Ends: ${openEndSum}` : ruleset}
             </div>
             <div className="text-[11px] text-slate-400 font-mono-tabular">
-              Boneyard: {state.boneyard.length}
+              Boneyard: {safeBoneyard.length}
             </div>
           </div>
 
           <div className="min-w-0 text-right">
             <div className="text-xs sm:text-sm font-bold text-slate-200 truncate">
-              {config.playerNames[oppPlayer]} ({state.hands[oppPlayer].length})
+              {config.playerNames[oppPlayer]} ({oppHand.length})
             </div>
             <div className="font-mono-tabular text-xs text-slate-300">
-              Score: <strong className="text-amber-300">{state.scores[oppPlayer]}</strong> / {targetScore}
+              Score: <strong className="text-amber-300">{safeScores[oppPlayer]}</strong> / {targetScore}
             </div>
           </div>
         </div>
@@ -548,7 +570,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
             boxShadow: 'inset 0 0 40px rgba(0,0,0,0.55)',
           }}
         >
-          {state.chain.length === 0 && (
+          {safeChain.length === 0 && (
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
               <p className="text-xs sm:text-sm text-emerald-100/60 font-medium">
                 Tap a domino below to open the table
@@ -636,14 +658,14 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
             </span>
             {mustDrawOrPass && (
               <div className="flex items-center gap-1.5 shrink-0">
-                {ruleset !== 'block' && state.boneyard.length > 0 ? (
+                {ruleset !== 'block' && safeBoneyard.length > 0 ? (
                   <button
                     type="button"
                     onClick={handleDraw}
                     className="min-h-[44px] min-w-[44px] px-3 rounded-xl gold-button text-xs flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     <Layers className="w-3.5 h-3.5" />
-                    <span>Draw ({state.boneyard.length})</span>
+                    <span>Draw ({safeBoneyard.length})</span>
                   </button>
                 ) : (
                   <button
@@ -703,7 +725,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       </div>
 
       {/* Pass & Play Hand Privacy Curtain */}
-      {localPassCurtain && config.mode === 'local' && state.roundWinner === null && (
+      {localPassCurtain && config.mode === 'local' && !hasRoundWinner && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/95 backdrop-blur-md p-4">
           <div className="glass-panel rounded-2xl w-full max-w-xs p-6 text-center space-y-4">
             <h3 className="font-display text-xl font-bold text-amber-100">
@@ -727,18 +749,20 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       )}
 
       {/* Round / Match Winner Modal */}
-      {isRoomSynced && state.roundWinner !== null && (
+      {isRoomSynced && hasRoundWinner && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
           <div className="glass-panel rounded-2xl w-full max-w-sm p-6 text-center space-y-4">
             <Trophy className="w-12 h-12 text-amber-300 mx-auto" />
             <h3 className="font-display text-2xl font-bold text-amber-100">
-              {state.matchWinner !== null
+              {hasMatchWinner && (state.matchWinner === 0 || state.matchWinner === 1)
                 ? `${config.playerNames[state.matchWinner]} Wins the Match!`
-                : `${config.playerNames[state.roundWinner]} Wins Round ${state.roundNumber}`}
+                : state.roundWinner === 0 || state.roundWinner === 1
+                ? `${config.playerNames[state.roundWinner]} Wins Round ${state.roundNumber}`
+                : `Round ${state.roundNumber} Complete`}
             </h3>
             <p className="text-sm text-slate-300">{state.lastMessage}</p>
             <p className="font-mono-tabular text-base font-bold text-amber-300">
-              {state.scores[0]} – {state.scores[1]}
+              {safeScores[0]} – {safeScores[1]}
             </p>
             <div className="flex gap-2.5 pt-2">
               <button
@@ -750,10 +774,10 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
               </button>
               <button
                 type="button"
-                onClick={state.matchWinner !== null ? handleRestartMatch : handleNextRound}
+                onClick={hasMatchWinner ? handleRestartMatch : handleNextRound}
                 className="flex-1 min-h-[44px] rounded-xl gold-button text-sm cursor-pointer"
               >
-                {state.matchWinner !== null ? 'New Match' : 'Next Round'}
+                {hasMatchWinner ? 'New Match' : 'Next Round'}
               </button>
             </div>
           </div>

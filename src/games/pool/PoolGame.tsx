@@ -15,6 +15,7 @@ import {
 } from '../../services/cosmeticsService';
 import { soundEngine } from '../../utils/soundEngine';
 import { generateMatchId, getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { normalizePoolState } from '../../services/gameStateNormalizer';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
 import {
   awardMatchXp,
@@ -451,10 +452,12 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
   isRoomSyncedRef.current = isRoomSynced;
   const activeMatchIdRef = useRef<string | null>(config.matchId || null);
 
+  const hasMatchWinner = match.winner === 0 || match.winner === 1;
+
   const isHumanTurn =
     isRoomSynced &&
     !config.isSpectator &&
-    match.winner === null &&
+    !hasMatchWinner &&
     !isShooting &&
     (config.mode === 'local' ||
       (config.mode === 'ai' && match.currentPlayer === 0) ||
@@ -508,7 +511,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
 
   const matchXpAwardedRef = useRef(false);
   useEffect(() => {
-    if (!isRoomSynced || match.winner === null) {
+    if (!isRoomSynced || (match.winner !== 0 && match.winner !== 1)) {
       matchXpAwardedRef.current = false;
       return;
     }
@@ -609,7 +612,9 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
           return;
         }
 
-        const incoming = room.gameState;
+        const incoming = room.gameState
+          ? normalizePoolState(room.gameState, config.playerNames)
+          : null;
         const incomingMatchId = incoming?.matchId;
         const hasStaleOrMissingState =
           !incoming || (Boolean(targetMatchId) && incomingMatchId !== targetMatchId);
@@ -664,7 +669,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
 
   const fireShot = useCallback(
     (angle: number, power: number, appliedSpin: SpinOffset) => {
-      if (isSimulatingRef.current || matchRef.current.winner !== null) return;
+      if (isSimulatingRef.current || matchRef.current.winner === 0 || matchRef.current.winner === 1) return;
       const cue = simBallsRef.current.find((b) => b.id === 0);
       if (!cue || cue.pocketed) return;
 
@@ -703,7 +708,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
   }, [match.turnId, selectedCue.shotTimerSec]);
 
   useEffect(() => {
-    if (!isRoomSynced || match.winner !== null || isShooting) return;
+    if (!isRoomSynced || hasMatchWinner || isShooting) return;
     const iv = setInterval(() => {
       setShotTimeLeft((prev) => {
         if (prev <= 1) {
@@ -741,7 +746,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
   // Smart AI Turn trigger
   useEffect(() => {
     if (config.mode !== 'ai') return;
-    if (match.winner !== null || match.currentPlayer !== 1 || isShooting) return;
+    if (hasMatchWinner || match.currentPlayer !== 1 || isShooting) return;
 
     let innerTimer: number | null = null;
     const timer = window.setTimeout(() => {
@@ -973,8 +978,10 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
             config.mode === 'local' ||
             (config.mode === 'ai' && prevPlayer === 0) ||
             (config.mode === 'online' && prevPlayer === (config.localPlayerIndex ?? 0));
+          const syncedHasWinner =
+            syncedNextState.winner === 0 || syncedNextState.winner === 1;
           const humanWon =
-            syncedNextState.winner !== null &&
+            syncedHasWinner &&
             (config.mode === 'local' ||
               (config.mode === 'ai' && syncedNextState.winner === 0) ||
               (config.mode === 'online' && syncedNextState.winner === (config.localPlayerIndex ?? 0)));
@@ -984,13 +991,13 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
           );
 
           if (syncedNextState.foulReason) soundEngine.foulBuzz();
-          if (syncedNextState.winner !== null) soundEngine.winFanfare();
+          if (syncedHasWinner) soundEngine.winFanfare();
           if (config.mode === 'online' && config.roomCode && !config.isSpectator) {
             updateRoomState(config.roomCode, {
               gameState: syncedNextState,
-              status: syncedNextState.winner !== null ? 'finished' : 'playing',
+              status: syncedHasWinner ? 'finished' : 'playing',
               ...(matchId ? { matchId } : {}),
-              ...(syncedNextState.winner !== null
+              ...(syncedHasWinner
                 ? {
                     winner: syncedNextState.winner,
                     endReason: syncedNextState.winReason || '8ball',
@@ -1137,7 +1144,8 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
               cueBall &&
               !cueBall.pocketed &&
               !isSimulatingRef.current &&
-              matchRef.current.winner === null
+              matchRef.current.winner !== 0 &&
+              matchRef.current.winner !== 1
             ) {
               if (matchRef.current.ballInHand && isHumanTurnRef.current) {
                 const valid = isValidCuePlacement(simBallsRef.current, cueBall.x, cueBall.y);
@@ -1177,10 +1185,11 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
 
                   const targetObj = simBallsRef.current.find((b) => b.id === preview.targetBallId);
                   if (targetObj) {
+                    const activePlayerGroup =
+                      matchRef.current.playerGroups?.[matchRef.current.currentPlayer] ?? null;
                     const legalHit =
-                      matchRef.current.playerGroups[matchRef.current.currentPlayer] === null ||
-                      getBallGroup(targetObj.id) ===
-                        matchRef.current.playerGroups[matchRef.current.currentPlayer] ||
+                      activePlayerGroup === null ||
+                      getBallGroup(targetObj.id) === activePlayerGroup ||
                       targetObj.id === 8;
                     ctx.strokeStyle = legalHit
                       ? 'rgba(251, 191, 36, 0.9)'
@@ -1222,7 +1231,8 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
               cueBall &&
               !cueBall.pocketed &&
               !isSimulatingRef.current &&
-              matchRef.current.winner === null
+              matchRef.current.winner !== 0 &&
+              matchRef.current.winner !== 1
             ) {
               const pullBack = pullPowerRef.current * 82;
               const startDist = BALL_R + 12 + pullBack;
@@ -1269,10 +1279,11 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
     return () => cancelAnimationFrame(rafId);
   }, [config.playerNames, config.mode, config.roomCode, config.localPlayerIndex, config.isSpectator, config.matchId, recordCareerProgress]);
 
-  const solidsLeft = match.balls.filter((b) => !b.pocketed && b.id >= 1 && b.id <= 7);
-  const stripesLeft = match.balls.filter((b) => !b.pocketed && b.id >= 9 && b.id <= 15);
+  const safeBalls = Array.isArray(match.balls) ? match.balls : [];
+  const solidsLeft = safeBalls.filter((b) => !b.pocketed && b.id >= 1 && b.id <= 7);
+  const stripesLeft = safeBalls.filter((b) => !b.pocketed && b.id >= 9 && b.id <= 15);
   const renderPlayerBalls = (idx: 0 | 1) => {
-    const grp = match.playerGroups[idx];
+    const grp = Array.isArray(match.playerGroups) ? match.playerGroups[idx] : null;
     if (!grp) return <span className="text-[11px] text-slate-400">Open Table</span>;
     const list = grp === 'solids' ? solidsLeft : stripesLeft;
     if (list.length === 0) {
@@ -1310,7 +1321,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
             <span className="text-xs sm:text-sm font-bold text-slate-100 truncate">
               {config.playerNames[0] || 'Player 1'}
             </span>
-            {match.currentPlayer === 0 && match.winner === null && (
+            {match.currentPlayer === 0 && !hasMatchWinner && (
               <span className="text-[10px] font-semibold text-emerald-300 shrink-0">· TURN</span>
             )}
           </div>
@@ -1328,7 +1339,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
 
         <div className={`min-w-0 text-right ${match.currentPlayer === 1 ? 'opacity-100' : 'opacity-65'}`}>
           <div className="flex items-center justify-end gap-1.5">
-            {match.currentPlayer === 1 && match.winner === null && (
+            {match.currentPlayer === 1 && !hasMatchWinner && (
               <span className="text-[10px] font-semibold text-emerald-300 shrink-0">TURN ·</span>
             )}
             <span className="text-xs sm:text-sm font-bold text-slate-100 truncate">
@@ -1514,7 +1525,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
       )}
 
       {/* Match Winner Overlay */}
-      {isRoomSynced && match.winner !== null && (
+      {isRoomSynced && (match.winner === 0 || match.winner === 1) && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
           <div className="glass-panel rounded-2xl w-full max-w-sm p-6 text-center space-y-4">
             <Trophy className="w-12 h-12 text-amber-300 mx-auto" />
@@ -1556,7 +1567,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
       title="8-Ball Pool"
       config={config}
       statusBanner={match.lastMessage}
-      victoryActive={isRoomSynced && match.winner !== null}
+      victoryActive={isRoomSynced && hasMatchWinner}
       onExit={onExit}
       onRestart={handleRestart}
       headerRightExtra={

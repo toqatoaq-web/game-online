@@ -25,9 +25,12 @@ export function evaluateShot(
 
   const nextBalls = ballsAfter.map((b) => ({ ...b }));
   const pocketed8 = shot.pocketedBallIds.includes(8);
-  const myGroup = prev.playerGroups[p];
+  const safePrevGroups: [BallGroup, BallGroup] = Array.isArray(prev.playerGroups)
+    ? [prev.playerGroups[0] ?? null, prev.playerGroups[1] ?? null]
+    : [null, null];
+  const myGroup: BallGroup = safePrevGroups[p] ?? null;
   const oppRemainingBefore = remainingInGroup(prev.balls, myGroup);
-  const onEightBall = myGroup !== null && oppRemainingBefore === 0;
+  const onEightBall = (myGroup === 'solids' || myGroup === 'stripes') && oppRemainingBefore === 0;
 
   // 1. Check 8-ball pocketed
   if (pocketed8) {
@@ -89,7 +92,7 @@ export function evaluateShot(
   let foulReason: string | null = null;
   if (shot.cuePocketed) {
     foulReason = 'Scratch — Cue ball pocketed!';
-  } else if (shot.firstHitBallId === null) {
+  } else if (shot.firstHitBallId === null || shot.firstHitBallId === undefined) {
     foulReason = 'Foul — Cue ball hit no object balls.';
   } else {
     const firstGroup = getBallGroup(shot.firstHitBallId);
@@ -97,7 +100,7 @@ export function evaluateShot(
       if (shot.firstHitBallId !== 8) {
         foulReason = 'Foul — Must strike the 8-Ball first.';
       }
-    } else if (myGroup !== null) {
+    } else if (myGroup === 'solids' || myGroup === 'stripes') {
       if (firstGroup !== myGroup) {
         foulReason = `Foul — Must strike ${myGroup} first.`;
       }
@@ -136,7 +139,7 @@ export function evaluateShot(
   }
 
   // 3. Assign groups if table is open and NOT the break shot
-  let nextGroups: [BallGroup, BallGroup] = [...prev.playerGroups] as [BallGroup, BallGroup];
+  let nextGroups: [BallGroup, BallGroup] = [...safePrevGroups];
   if (!prev.isBreakShot && myGroup === null && shot.pocketedBallIds.length > 0) {
     const firstPocketedGroup = getBallGroup(shot.pocketedBallIds[0]);
     if (firstPocketedGroup) {
@@ -146,7 +149,7 @@ export function evaluateShot(
   }
 
   // 4. Determine if active player continues turn
-  const activeGroupAfter = nextGroups[p];
+  const activeGroupAfter: BallGroup = nextGroups[p] ?? null;
   let pocketedOwnBall = false;
   if (shot.pocketedBallIds.length > 0) {
     if (prev.isBreakShot || activeGroupAfter === null) {
@@ -159,7 +162,7 @@ export function evaluateShot(
   const nextPlayer: 0 | 1 = pocketedOwnBall ? p : opp;
   const nextName = playerNames[nextPlayer] || `Player ${nextPlayer + 1}`;
   const groupNote =
-    nextGroups[p] && !prev.playerGroups[p]
+    nextGroups[p] && !safePrevGroups[p]
       ? ` ${pName} is ${nextGroups[p].toUpperCase()}!`
       : '';
 
@@ -184,7 +187,7 @@ export function computeAIShot(
   difficulty: 'easy' | 'medium' | 'hard'
 ): { angle: number; power: number; placeCue?: { x: number; y: number } } {
   const cue = state.balls.find((b) => b.id === 0)!;
-  const myGroup = state.playerGroups[state.currentPlayer];
+  const myGroup: BallGroup = (Array.isArray(state.playerGroups) ? state.playerGroups[state.currentPlayer] : null) ?? null;
 
   if (state.isBreakShot) {
     return { angle: (Math.random() - 0.5) * 0.04, power: 0.96 };

@@ -81,20 +81,22 @@ export function createDominoRound(
 }
 
 export function getOpenEnds(chain: PlacedDomino[]): { left: number; right: number } | null {
-  if (chain.length === 0) return null;
+  const safeChain = Array.isArray(chain) ? chain : [];
+  if (safeChain.length === 0) return null;
   return {
-    left: chain[0].leftPip,
-    right: chain[chain.length - 1].rightPip,
+    left: safeChain[0].leftPip,
+    right: safeChain[safeChain.length - 1].rightPip,
   };
 }
 
 export function computeAllFivesOpenSum(chain: PlacedDomino[]): number {
-  if (chain.length === 0) return 0;
-  if (chain.length === 1) {
-    return chain[0].leftPip + chain[0].rightPip;
+  const safeChain = Array.isArray(chain) ? chain : [];
+  if (safeChain.length === 0) return 0;
+  if (safeChain.length === 1) {
+    return safeChain[0].leftPip + safeChain[0].rightPip;
   }
-  const first = chain[0];
-  const last = chain[chain.length - 1];
+  const first = safeChain[0];
+  const last = safeChain[safeChain.length - 1];
   const leftVal = first.isDouble ? first.leftPip * 2 : first.leftPip;
   const rightVal = last.isDouble ? last.rightPip * 2 : last.rightPip;
   return leftVal + rightVal;
@@ -104,8 +106,9 @@ export function getPlayableEnds(
   chain: PlacedDomino[],
   tile: DominoTile
 ): ('left' | 'right')[] {
-  if (chain.length === 0) return ['right'];
-  const ends = getOpenEnds(chain)!;
+  const safeChain = Array.isArray(chain) ? chain : [];
+  if (safeChain.length === 0) return ['right'];
+  const ends = getOpenEnds(safeChain)!;
   const res: ('left' | 'right')[] = [];
   if (tile.a === ends.left || tile.b === ends.left) res.push('left');
   if (tile.a === ends.right || tile.b === ends.right) res.push('right');
@@ -113,7 +116,8 @@ export function getPlayableEnds(
 }
 
 export function handPipSum(hand: DominoTile[]): number {
-  return hand.reduce((sum, t) => sum + t.a + t.b, 0);
+  const safeHand = Array.isArray(hand) ? hand : [];
+  return safeHand.reduce((sum, t) => sum + t.a + t.b, 0);
 }
 
 export function playDominoTile(

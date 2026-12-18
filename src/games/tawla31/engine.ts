@@ -286,13 +286,13 @@ function searchMaxSequences31(
 }
 
 export function getLegalFirstMoves31(state: Tawla31State): Tawla31Move[] {
-  if (!state.hasRolled || state.roundWinner !== null) return [];
+  if (!state.hasRolled || state.roundWinner === 0 || state.roundWinner === 1) return [];
   const seqs = searchMaxSequences31(
     state.points,
     state.borneOff,
     state.currentPlayer,
-    state.dice,
-    state.usedDiceIndices
+    Array.isArray(state.dice) ? state.dice : [],
+    Array.isArray(state.usedDiceIndices) ? state.usedDiceIndices : []
   );
   const firsts: Tawla31Move[] = [];
   const seen = new Set<string>();
@@ -319,14 +319,14 @@ export function getLegalTargetOptionsFrom31(
   fromPoint: number,
   prioritizedDieIndex: number | null = null
 ): Tawla31TargetOption[] {
-  if (!state.hasRolled || state.roundWinner !== null) return [];
+  if (!state.hasRolled || state.roundWinner === 0 || state.roundWinner === 1) return [];
 
   const seqs = searchMaxSequences31(
     state.points,
     state.borneOff,
     state.currentPlayer,
-    state.dice,
-    state.usedDiceIndices
+    Array.isArray(state.dice) ? state.dice : [],
+    Array.isArray(state.usedDiceIndices) ? state.usedDiceIndices : []
   );
 
   // Order sequences so ones starting with prioritizedDieIndex are evaluated first

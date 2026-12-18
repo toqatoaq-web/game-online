@@ -18,6 +18,7 @@ import { TableCustomizerPopover } from '../../components/TableCustomizerPopover'
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
 import { generateMatchId, getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { normalizeTawla31State } from '../../services/gameStateNormalizer';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
 import {
   awardMatchXp,
@@ -120,9 +121,21 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
   isRoomSyncedRef.current = isRoomSynced;
   const activeMatchIdRef = useRef<string | null>(config.matchId || null);
 
+  const hasRoundWinner = state.roundWinner === 0 || state.roundWinner === 1;
+  const hasMatchWinner = state.matchWinner === 0 || state.matchWinner === 1;
+  const safeDice = useMemo(() => (Array.isArray(state.dice) ? state.dice : []), [state.dice]);
+  const safeUsedDice = useMemo(
+    () => (Array.isArray(state.usedDiceIndices) ? state.usedDiceIndices : []),
+    [state.usedDiceIndices]
+  );
+  const safeScores: [number, number] = [
+    typeof state.scores?.[0] === 'number' ? state.scores[0] : 0,
+    typeof state.scores?.[1] === 'number' ? state.scores[1] : 0,
+  ];
+
   const matchXpAwardedRef = useRef(false);
   useEffect(() => {
-    if (!isRoomSynced || state.matchWinner === null) {
+    if (!isRoomSynced || (state.matchWinner !== 0 && state.matchWinner !== 1)) {
       matchXpAwardedRef.current = false;
       return;
     }
@@ -178,8 +191,8 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
   const isHumanTurn =
     isRoomSynced &&
     !config.isSpectator &&
-    state.roundWinner === null &&
-    state.matchWinner === null &&
+    !hasRoundWinner &&
+    !hasMatchWinner &&
     (config.mode === 'local' ||
       (config.mode === 'ai' && state.currentPlayer === 0) ||
       (config.mode === 'online' && state.currentPlayer === (config.localPlayerIndex ?? 0)));
@@ -190,11 +203,12 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       if (config.mode === 'online' && config.roomCode) {
         const matchId = activeMatchIdRef.current || config.matchId || undefined;
         const payload: Tawla31State = matchId ? { ...next, matchId } : next;
+        const finished = payload.matchWinner === 0 || payload.matchWinner === 1;
         await updateRoomState(config.roomCode, {
           gameState: payload,
-          status: payload.matchWinner !== null ? 'finished' : 'playing',
+          status: finished ? 'finished' : 'playing',
           ...(matchId ? { matchId } : {}),
-          ...(payload.matchWinner !== null
+          ...(finished
             ? { winner: payload.matchWinner, endReason: 'race_to_31' }
             : {}),
           turnStartedAt: Date.now(),
@@ -223,7 +237,9 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
         return;
       }
 
-      const incoming = room.gameState;
+      const incoming = room.gameState
+        ? normalizeTawla31State(room.gameState, config.playerNames)
+        : null;
       const incomingMatchId = incoming?.matchId;
       const hasStaleOrMissingState =
         !incoming || (Boolean(targetMatchId) && incomingMatchId !== targetMatchId);
@@ -278,15 +294,15 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       if (selectedDieIndex !== null) setSelectedDieIndex(null);
       return;
     }
-    const unused = state.dice
+    const unused = safeDice
       .map((_, i) => i)
-      .filter((i) => !state.usedDiceIndices.includes(i));
+      .filter((i) => !safeUsedDice.includes(i));
     if (unused.length === 0) {
       if (selectedDieIndex !== null) setSelectedDieIndex(null);
     } else if (selectedDieIndex === null || !unused.includes(selectedDieIndex)) {
       setSelectedDieIndex(unused[0]);
     }
-  }, [state.hasRolled, state.dice, state.usedDiceIndices, turnMovesComplete, selectedDieIndex]);
+  }, [state.hasRolled, safeDice, safeUsedDice, turnMovesComplete, selectedDieIndex]);
 
   const legalMoves = useMemo(
     () => (turnMovesComplete ? [] : getLegalFirstMoves31(state)),
@@ -316,7 +332,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
 
   const handleRollDice = useCallback(() => {
     const cur = stateRef.current;
-    if (cur.hasRolled || cur.roundWinner !== null || isStepping) return;
+    if (cur.hasRolled || cur.roundWinner === 0 || cur.roundWinner === 1 || isStepping) return;
 
     const session = stepSessionRef.current;
     soundEngine.diceRattle();
@@ -363,7 +379,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
   // AI Turn automation (strictly obeys First Runner opening rule via engine.ts)
   useEffect(() => {
     if (config.mode !== 'ai') return;
-    if (state.roundWinner !== null || state.matchWinner !== null || state.currentPlayer !== 1) return;
+    if (hasRoundWinner || hasMatchWinner || state.currentPlayer !== 1) return;
     if (rolling || isStepping) return;
 
     if (!state.hasRolled) {
@@ -376,12 +392,12 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       if (!move) return;
       soundEngine.woodClack();
       const next = executeMove31(stateRef.current, move, config.playerNames);
-      if (next.roundWinner !== null) soundEngine.winFanfare();
+      if (next.roundWinner === 0 || next.roundWinner === 1) soundEngine.winFanfare();
       setState(next);
     }, 520);
 
     return () => clearTimeout(t);
-  }, [config.mode, config.difficulty, config.playerNames, state, rolling, isStepping, handleRollDice]);
+  }, [config.mode, config.difficulty, config.playerNames, state, hasRoundWinner, hasMatchWinner, rolling, isStepping, handleRollDice]);
 
   const executeTargetOption = (option: Tawla31TargetOption) => {
     if (option.steps.length === 0 || isStepping) return;
@@ -398,7 +414,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
         config.playerNames
       );
       setState(nextState);
-      if (nextState.roundWinner !== null) {
+      if (nextState.roundWinner === 0 || nextState.roundWinner === 1) {
         soundEngine.winFanfare();
         setTurnUndoStack([]);
         setTurnMovesComplete(false);
@@ -428,7 +444,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       setState(nextState);
       idx++;
 
-      if (nextState.roundWinner !== null) {
+      if (nextState.roundWinner === 0 || nextState.roundWinner === 1) {
         soundEngine.winFanfare();
         setIsStepping(false);
         setTurnUndoStack([]);
@@ -487,7 +503,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
 
   const handleSelectDiePriority = (dieIdx: number) => {
     if (!isHumanTurn || rolling || isStepping || turnMovesComplete) return;
-    if (state.usedDiceIndices.includes(dieIdx)) return;
+    if (safeUsedDice.includes(dieIdx)) return;
     soundEngine.uiClick();
     setSelectedDieIndex(dieIdx);
   };
@@ -517,9 +533,9 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
   const handleNextRound = () => {
     clearPendingTimers();
     soundEngine.uiClick();
-    const starter: 0 | 1 = state.roundWinner ?? 0;
+    const starter: 0 | 1 = state.roundWinner === 1 ? 1 : 0;
     const next = createTawla31RoundState(
-      state.scores,
+      safeScores,
       state.roundNumber + 1,
       starter,
       state.turnId + 1,
@@ -640,7 +656,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       config={config}
       landscapeRecommended
       statusBanner={state.lastMessage}
-      victoryActive={isRoomSynced && (state.roundWinner !== null || state.matchWinner !== null)}
+      victoryActive={isRoomSynced && (hasRoundWinner || hasMatchWinner)}
       onExit={onExit}
       onRestart={handleRestartMatch}
       headerRightExtra={
@@ -716,7 +732,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
                 {config.playerNames[0] || 'Ivory'}
               </div>
               <div className="font-mono-tabular text-[10px] text-slate-300">
-                <strong className="text-amber-300">{state.scores[0]}</strong> / 31
+                <strong className="text-amber-300">{safeScores[0]}</strong> / 31
               </div>
             </div>
           </div>
@@ -738,7 +754,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
                 {config.playerNames[1] || 'Obsidian'}
               </div>
               <div className="font-mono-tabular text-[10px] text-slate-300">
-                <strong className="text-amber-300">{state.scores[1]}</strong> / 31
+                <strong className="text-amber-300">{safeScores[1]}</strong> / 31
               </div>
             </div>
             <span className="w-2.5 h-2.5 rounded-full bg-slate-800 border border-amber-300/70 shrink-0" />
@@ -784,7 +800,7 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
                   onPointClick={handlePointClick}
                   onBearOffClick={handleBearOffClick}
                   centerOverlay={
-                    state.roundWinner === null && state.matchWinner === null ? (
+                    !hasRoundWinner && !hasMatchWinner ? (
                       <div
                         className="pointer-events-auto flex items-center justify-center"
                         style={{ transform: `rotate(${-boardRotation}deg)` }}
@@ -792,8 +808,8 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
                         {state.hasRolled ? (
                           <div className="px-2.5 py-1.5 rounded-2xl bg-slate-950/75 backdrop-blur-md border border-amber-400/45 shadow-[0_8px_24px_rgba(0,0,0,0.7)] flex items-center gap-1.5">
                             <TumblingDice
-                              dice={state.dice}
-                              usedIndices={state.usedDiceIndices}
+                              dice={safeDice}
+                              usedIndices={safeUsedDice}
                               rolling={rolling}
                               size="sm"
                               selectedDieIndex={isHumanTurn ? selectedDieIndex : null}
@@ -1025,19 +1041,21 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
       )}
 
       {/* Round / Match Winner Modal */}
-      {isRoomSynced && state.roundWinner !== null && (
+      {isRoomSynced && hasRoundWinner && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
           <div className="glass-panel rounded-2xl w-full max-w-sm p-6 text-center space-y-4">
             <Trophy className="w-12 h-12 text-amber-300 mx-auto" />
             <h3 className="font-display text-2xl font-bold text-amber-100">
-              {state.matchWinner !== null
+              {hasMatchWinner && (state.matchWinner === 0 || state.matchWinner === 1)
                 ? `${config.playerNames[state.matchWinner]} Wins the 31 Match!`
-                : `${config.playerNames[state.roundWinner]} Wins Round ${state.roundNumber}`}
+                : state.roundWinner === 0 || state.roundWinner === 1
+                ? `${config.playerNames[state.roundWinner]} Wins Round ${state.roundNumber}`
+                : `Round ${state.roundNumber} Complete`}
             </h3>
             <p className="text-sm text-slate-300">
               Awarded +{state.roundPointsAwarded} points · Match Score:{' '}
               <span className="font-mono-tabular font-bold text-amber-300">
-                {state.scores[0]} – {state.scores[1]}
+                {safeScores[0]} – {safeScores[1]}
               </span>
             </p>
             <div className="flex gap-2.5 pt-2">
@@ -1050,10 +1068,10 @@ export const Tawla31Game: React.FC<Props> = ({ config, onExit }) => {
               </button>
               <button
                 type="button"
-                onClick={state.matchWinner !== null ? handleRestartMatch : handleNextRound}
+                onClick={hasMatchWinner ? handleRestartMatch : handleNextRound}
                 className="flex-1 min-h-[44px] rounded-xl gold-button text-sm cursor-pointer"
               >
-                {state.matchWinner !== null ? 'New Match' : 'Next Round'}
+                {hasMatchWinner ? 'New Match' : 'Next Round'}
               </button>
             </div>
           </div>

@@ -6,6 +6,7 @@ import { TableCustomizerPopover } from '../../components/TableCustomizerPopover'
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
 import { generateMatchId, getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { normalizeChessState } from '../../services/gameStateNormalizer';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
 import { awardMatchXp } from '../../services/playerProfileService';
 import {
@@ -27,6 +28,15 @@ interface Props {
 }
 
 type TimePreset = 'blitz3' | 'rapid10' | 'unlimited';
+
+const CHESS_FINISHED_STATUSES = new Set<ChessState['status']>([
+  'checkmate',
+  'stalemate',
+  'draw50',
+  'drawRepetition',
+  'drawMaterial',
+  'timeout',
+]);
 
 const CAPTURE_ORDER: Record<PieceType, number> = {
   q: 5,
@@ -82,6 +92,10 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
   isRoomSyncedRef.current = isRoomSynced;
   const activeMatchIdRef = useRef<string | null>(config.matchId || null);
 
+  const isMatchFinished =
+    CHESS_FINISHED_STATUSES.has(state.status) &&
+    (state.winner === 'w' || state.winner === 'b' || state.winner === 'draw');
+
   const isHumanTurn =
     isRoomSynced &&
     !config.isSpectator &&
@@ -96,11 +110,14 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
       if (config.mode === 'online' && config.roomCode) {
         const matchId = activeMatchIdRef.current || config.matchId || undefined;
         const payload: ChessState = matchId ? { ...next, matchId } : next;
+        const finished =
+          CHESS_FINISHED_STATUSES.has(payload.status) &&
+          (payload.winner === 'w' || payload.winner === 'b' || payload.winner === 'draw');
         await updateRoomState(config.roomCode, {
           gameState: payload,
-          status: payload.status !== 'playing' ? 'finished' : 'playing',
+          status: finished ? 'finished' : 'playing',
           ...(matchId ? { matchId } : {}),
-          ...(payload.status !== 'playing'
+          ...(finished
             ? { winner: payload.winner, endReason: payload.status }
             : {}),
           turnStartedAt: Date.now(),
@@ -129,7 +146,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
         return;
       }
 
-      const incoming = room.gameState;
+      const incoming = room.gameState ? normalizeChessState(room.gameState) : null;
       const incomingMatchId = incoming?.matchId;
       const hasStaleOrMissingState =
         !incoming || (Boolean(targetMatchId) && incomingMatchId !== targetMatchId);
@@ -185,7 +202,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
 
   const matchXpAwardedRef = useRef(false);
   useEffect(() => {
-    if (!isRoomSynced || state.status === 'playing' || state.winner === null) {
+    if (!isRoomSynced || !isMatchFinished) {
       matchXpAwardedRef.current = false;
       return;
     }
@@ -218,6 +235,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
     }
   }, [
     isRoomSynced,
+    isMatchFinished,
     state.status,
     state.winner,
     state.turnId,
@@ -368,12 +386,19 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
   const whiteName = config.playerNames[0] || 'White';
   const blackName = config.playerNames[1] || 'Black';
 
+  const safeHistory = Array.isArray(state.history) ? state.history : [];
   const sortedWhiteCaps = useMemo(
-    () => [...state.capturedByWhite].sort((a, b) => CAPTURE_ORDER[b] - CAPTURE_ORDER[a]),
+    () =>
+      [...(Array.isArray(state.capturedByWhite) ? state.capturedByWhite : [])].sort(
+        (a, b) => CAPTURE_ORDER[b] - CAPTURE_ORDER[a]
+      ),
     [state.capturedByWhite]
   );
   const sortedBlackCaps = useMemo(
-    () => [...state.capturedByBlack].sort((a, b) => CAPTURE_ORDER[b] - CAPTURE_ORDER[a]),
+    () =>
+      [...(Array.isArray(state.capturedByBlack) ? state.capturedByBlack : [])].sort(
+        (a, b) => CAPTURE_ORDER[b] - CAPTURE_ORDER[a]
+      ),
     [state.capturedByBlack]
   );
 
@@ -652,12 +677,12 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
               <span className="font-mono-tabular text-slate-400">#{state.fullmoveNumber}</span>
             </div>
             <div className="flex-1 overflow-x-auto lg:overflow-y-auto custom-scroll flex lg:grid lg:grid-cols-2 gap-x-2 gap-y-1 items-center lg:items-start text-xs font-mono-tabular">
-              {state.history.length === 0 ? (
+              {safeHistory.length === 0 ? (
                 <span className="text-slate-500 text-[11px] lg:col-span-2">
                   White to open
                 </span>
               ) : (
-                state.history.map((san, idx) => (
+                safeHistory.map((san, idx) => (
                   <span key={idx} className="text-slate-200 whitespace-nowrap">
                     {idx % 2 === 0 ? `${Math.floor(idx / 2) + 1}. ` : ''}
                     {san}
@@ -697,7 +722,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
       )}
 
       {/* Game Over Modal */}
-      {isRoomSynced && state.status !== 'playing' && (
+      {isRoomSynced && isMatchFinished && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
           <div className="glass-panel rounded-2xl w-full max-w-sm p-6 text-center space-y-4">
             <Trophy className="w-12 h-12 text-amber-300 mx-auto" />
@@ -705,7 +730,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
               {resultTitle}
             </h3>
             <p className="text-xs text-slate-300 font-mono-tabular">
-              {state.history.length} half-moves played
+              {safeHistory.length} half-moves played
             </p>
             <div className="flex gap-2.5 pt-2">
               <button

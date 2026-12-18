@@ -29,6 +29,7 @@ export function computeSnakeLayout(
   boxW: number,
   boxH: number
 ): SnakeLayoutResult {
+  const safeChain = Array.isArray(chain) ? chain.filter(Boolean) : [];
   const safeW = Math.max(260, boxW);
   const safeH = Math.max(170, boxH);
 
@@ -36,7 +37,7 @@ export function computeSnakeLayout(
   const baseH = Math.round(baseW * 0.52);
   const gap = 3;
 
-  if (chain.length === 0) {
+  if (safeChain.length === 0) {
     return {
       tiles: [],
       leftAnchor: { x: safeW / 2, y: safeH / 2 },
@@ -76,8 +77,8 @@ export function computeSnakeLayout(
     return { sx: baseW, sy: baseH, rot: d === 'right' ? 0 : 180 };
   };
 
-  for (let i = 0; i < chain.length; i++) {
-    const placed = chain[i];
+  for (let i = 0; i < safeChain.length; i++) {
+    const placed = safeChain[i];
 
     if (i === 0) {
       const sp = spanFor(placed, 'right');

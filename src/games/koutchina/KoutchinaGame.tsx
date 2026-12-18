@@ -14,6 +14,7 @@ import { TableCustomizerPopover } from '../../components/TableCustomizerPopover'
 import { useCosmeticsPreferences, WOVEN_BAIZE_GRAIN_CSS } from '../../services/cosmeticsService';
 import { soundEngine } from '../../utils/soundEngine';
 import { generateMatchId, getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { normalizeKoutchinaState } from '../../services/gameStateNormalizer';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
 import {
   awardMatchXp,
@@ -193,7 +194,9 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
           return;
         }
 
-        const incoming = room.gameState;
+        const incoming = room.gameState
+          ? normalizeKoutchinaState(room.gameState, config.playerNames)
+          : null;
         const incomingMatchId = incoming?.matchId;
         const hasStaleOrMissingState =
           !incoming || (Boolean(targetMatchId) && incomingMatchId !== targetMatchId);
@@ -302,8 +305,9 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
     });
     soundEngine.winFanfare();
     const localIdx = config.mode === 'online' ? config.localPlayerIndex ?? 0 : 0;
+    const safeWinnerSeats = Array.isArray(state.winnerSeats) ? state.winnerSeats : [];
     const won =
-      config.mode === 'local' || state.winnerSeats.includes(localIdx);
+      config.mode === 'local' || safeWinnerSeats.includes(localIdx);
     awardMatchXp({
       gameId: 'koutchina',
       won,
@@ -663,7 +667,7 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
                 </div>
               </div>
 
-              {canActLocally && !state.trenteEtUn.hasDrawn && state.trenteEtUn.knockerSeat === null && (
+              {canActLocally && !state.trenteEtUn.hasDrawn && typeof state.trenteEtUn.knockerSeat !== 'number' && (
                 <button
                   type="button"
                   onClick={() => {

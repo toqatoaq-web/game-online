@@ -23,6 +23,7 @@ import { TableCustomizerPopover } from '../../components/TableCustomizerPopover'
 import { useElementSize } from '../../hooks/useElementSize';
 import { soundEngine } from '../../utils/soundEngine';
 import { generateMatchId, getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
+import { normalizeLudoState } from '../../services/gameStateNormalizer';
 import { reportTournamentMatchWinner } from '../../services/tournamentService';
 import {
   awardMatchXp,
@@ -162,10 +163,14 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
   isRoomSyncedRef.current = isRoomSynced;
   const activeMatchIdRef = useRef<string | null>(config.matchId || null);
 
+  const hasWinnerText = typeof state.winnerText === 'string' && state.winnerText.trim().length > 0;
+  const hasValidDice =
+    typeof state.diceValue === 'number' && state.diceValue >= 1 && state.diceValue <= 6;
+
   const isHumanTurn =
     isRoomSynced &&
     !config.isSpectator &&
-    !state.winnerText &&
+    !hasWinnerText &&
     !animatingToken &&
     (config.mode === 'local' ||
       (config.mode === 'ai' && state.currentSeatIndex === 0) ||
@@ -178,11 +183,12 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
       if (config.mode === 'online' && config.roomCode) {
         const matchId = activeMatchIdRef.current || config.matchId || undefined;
         const payload: LudoState = matchId ? { ...next, matchId } : next;
+        const finished = typeof payload.winnerText === 'string' && payload.winnerText.trim().length > 0;
         await updateRoomState(config.roomCode, {
           gameState: payload,
-          status: payload.winnerText ? 'finished' : 'playing',
+          status: finished ? 'finished' : 'playing',
           ...(matchId ? { matchId } : {}),
-          ...(payload.winnerText
+          ...(finished
             ? { winner: payload.winnerText, endReason: 'all_tokens_home' }
             : {}),
           turnStartedAt: Date.now(),
@@ -211,7 +217,9 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
         return;
       }
 
-      const incoming = room.gameState;
+      const incoming = room.gameState
+        ? normalizeLudoState(room.gameState, config.playerNames)
+        : null;
       const incomingMatchId = incoming?.matchId;
       const hasStaleOrMissingState =
         !incoming || (Boolean(targetMatchId) && incomingMatchId !== targetMatchId);
@@ -258,7 +266,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
 
   const matchXpAwardedRef = useRef(false);
   useEffect(() => {
-    if (!isRoomSynced || !state.winnerText) {
+    if (!isRoomSynced || !hasWinnerText) {
       matchXpAwardedRef.current = false;
       return;
     }
@@ -656,7 +664,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
       title="Ludo Club"
       config={config}
       statusBanner={state.lastMessage}
-      victoryActive={isRoomSynced && Boolean(state.winnerText)}
+      victoryActive={isRoomSynced && hasWinnerText}
       onExit={onExit}
       onRestart={() => handleRestart(variant)}
       headerRightExtra={
@@ -1036,9 +1044,9 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
                     transform: `rotate(${-boardRotation}deg)`,
                   }}
                 >
-                  {state.hasRolled && state.diceValue !== null ? (
+                  {state.hasRolled && hasValidDice ? (
                     <div className="p-1 rounded-2xl bg-slate-950/75 backdrop-blur-sm border border-amber-400/50 shadow-[0_6px_18px_rgba(0,0,0,0.75)]">
-                      <Dice3D dice={[state.diceValue]} rolling={rolling} size="sm" />
+                      <Dice3D dice={[state.diceValue as number]} rolling={rolling} size="sm" />
                     </div>
                   ) : isHumanTurn && !rolling ? (
                     <button
@@ -1050,9 +1058,9 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
                     >
                       <Dices className="w-5 h-5" />
                     </button>
-                  ) : state.diceValue !== null ? (
+                  ) : hasValidDice ? (
                     <div className="p-1 rounded-2xl bg-slate-950/65 backdrop-blur-sm border border-white/15">
-                      <Dice3D dice={[state.diceValue]} rolling={rolling} size="sm" />
+                      <Dice3D dice={[state.diceValue as number]} rolling={rolling} size="sm" />
                     </div>
                   ) : (
                     <div className="w-8 h-8 rounded-full bg-slate-950/70 border border-amber-400/35 flex items-center justify-center">
@@ -1316,7 +1324,7 @@ export const LudoGame: React.FC<Props> = ({ config, onExit }) => {
       )}
 
       {/* Winner Modal */}
-      {isRoomSynced && state.winnerText && (
+      {isRoomSynced && hasWinnerText && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
           <div className="glass-panel rounded-2xl w-full max-w-sm p-6 text-center space-y-4">
             <Trophy className="w-12 h-12 text-amber-300 mx-auto" />

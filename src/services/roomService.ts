@@ -34,6 +34,7 @@ import {
   subscribeServerVoicePair,
   subscribeServerVoicePeers,
 } from './serverRealtimeClient';
+import { normalizeGameState } from './gameStateNormalizer';
 
 export interface FirebaseUserConfig {
   apiKey: string;
@@ -482,6 +483,15 @@ function normalizeRoomData<TState = unknown>(
   const socialEvents = toSocialArray(raw.socialEvents);
   const turnTs = raw.turnTimestamp ?? raw.turnStartedAt ?? meta.updatedAt;
 
+  const playersMap = raw.players || {};
+  const seatNames = Object.values(playersMap)
+    .sort((a, b) => a.seatIndex - b.seatIndex)
+    .map((p) => p.name);
+  const normalizedGameState =
+    raw.gameState !== null && raw.gameState !== undefined
+      ? normalizeGameState<TState>(meta.gameId, raw.gameState, seatNames)
+      : null;
+
   return {
     code: meta.code,
     gameId: meta.gameId,
@@ -499,9 +509,9 @@ function normalizeRoomData<TState = unknown>(
       winner: resolvedWinner,
       endReason: resolvedEndReason,
     },
-    players: raw.players || {},
+    players: playersMap,
     gameConfig: meta.gameConfig || {},
-    gameState: raw.gameState ?? null,
+    gameState: normalizedGameState,
     turnStartedAt: turnTs,
     turnTimestamp: turnTs,
     lastAction: raw.lastAction || '',
@@ -1029,22 +1039,20 @@ export async function updateRoomState<TState>(
   const now = Date.now();
 
   if (isFirebaseConnected() && firebaseDb) {
-    const rootUpdates: Record<string, unknown> = {};
-    const metaUpdates: Record<string, unknown> = { updatedAt: now };
+    const combinedUpdates: Record<string, unknown> = {
+      'meta/updatedAt': now,
+    };
 
-    if (patch.status !== undefined) metaUpdates.status = patch.status;
-    if (patch.matchId !== undefined) metaUpdates.matchId = patch.matchId;
-    if (patch.winner !== undefined) metaUpdates.winner = patch.winner;
-    if (patch.endReason !== undefined) metaUpdates.endReason = patch.endReason;
-    if (patch.gameConfig !== undefined) metaUpdates.gameConfig = patch.gameConfig;
-    if (patch.gameState !== undefined) rootUpdates.gameState = patch.gameState;
-    if (patch.turnStartedAt !== undefined) rootUpdates.turnTimestamp = patch.turnStartedAt;
-    if (patch.lastAction !== undefined) rootUpdates.lastAction = patch.lastAction;
+    if (patch.status !== undefined) combinedUpdates['meta/status'] = patch.status;
+    if (patch.matchId !== undefined) combinedUpdates['meta/matchId'] = patch.matchId;
+    if (patch.winner !== undefined) combinedUpdates['meta/winner'] = patch.winner;
+    if (patch.endReason !== undefined) combinedUpdates['meta/endReason'] = patch.endReason;
+    if (patch.gameConfig !== undefined) combinedUpdates['meta/gameConfig'] = patch.gameConfig;
+    if (patch.gameState !== undefined) combinedUpdates.gameState = patch.gameState;
+    if (patch.turnStartedAt !== undefined) combinedUpdates.turnTimestamp = patch.turnStartedAt;
+    if (patch.lastAction !== undefined) combinedUpdates.lastAction = patch.lastAction;
 
-    await update(ref(firebaseDb, `rooms/${cleanCode}/meta`), metaUpdates);
-    if (Object.keys(rootUpdates).length > 0) {
-      await update(ref(firebaseDb, `rooms/${cleanCode}`), rootUpdates);
-    }
+    await update(ref(firebaseDb, `rooms/${cleanCode}`), combinedUpdates);
     return;
   }
 

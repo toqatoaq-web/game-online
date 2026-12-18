@@ -114,10 +114,18 @@ export function areTeammates(variant: LudoVariant, seatA: number, seatB: number)
 }
 
 export function getMovableTokenIndices(state: LudoState): number[] {
-  if (!state.hasRolled || state.diceValue === null || state.winnerText) return [];
+  if (
+    !state.hasRolled ||
+    typeof state.diceValue !== 'number' ||
+    state.diceValue < 1 ||
+    state.diceValue > 6 ||
+    (typeof state.winnerText === 'string' && state.winnerText.trim().length > 0)
+  ) {
+    return [];
+  }
   const seat = state.activeSeats[state.currentSeatIndex];
   const dice = state.diceValue;
-  const list = state.tokens[seat] || [];
+  const list = state.tokens?.[seat] || [];
   const movable: number[] = [];
 
   list.forEach((prog, idx) => {
