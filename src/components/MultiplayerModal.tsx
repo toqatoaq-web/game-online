@@ -56,6 +56,7 @@ import {
   loadPlayerProfile,
 } from '../services/playerProfileService';
 import { FloatingVoiceControls } from './FloatingVoiceControls';
+import { PlayerAvatar } from './PlayerAvatar';
 import { TournamentBracketModal } from './TournamentBracketModal';
 import { soundEngine } from '../utils/soundEngine';
 
@@ -957,11 +958,19 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                     key={seatIdx}
                     className="flex items-center justify-between rounded-xl bg-slate-900/70 border border-slate-800 px-3.5 py-2.5 text-sm"
                   >
-                    <div className="flex items-center gap-2.5">
-                      <span className="font-mono-tabular text-xs text-slate-400">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="font-mono-tabular text-xs text-slate-400 shrink-0">
                         #{seatIdx + 1}
                       </span>
-                      <span className={p ? 'text-slate-100 font-medium' : 'text-slate-500 italic'}>
+                      {p && (
+                        <PlayerAvatar
+                          avatar={p.avatar}
+                          fallbackText={p.name}
+                          size="sm"
+                          showGoldBorder
+                        />
+                      )}
+                      <span className={p ? 'text-slate-100 font-medium truncate' : 'text-slate-500 italic'}>
                         {p ? p.name : 'Waiting for player...'}
                       </span>
                     </div>

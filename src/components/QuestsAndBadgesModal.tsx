@@ -19,6 +19,7 @@ import {
 } from '../services/playerProfileService';
 import { GameId, RecentOpponent } from '../types/game';
 import { soundEngine } from '../utils/soundEngine';
+import { PlayerAvatar } from './PlayerAvatar';
 
 interface Props {
   isOpen: boolean;
@@ -277,7 +278,12 @@ export const QuestsAndBadgesModal: React.FC<Props> = ({
                       className="rounded-xl p-3 bg-slate-900/85 border border-slate-800 flex items-center justify-between gap-2.5"
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="text-xl shrink-0">{op.avatar}</span>
+                        <PlayerAvatar
+                          avatar={op.avatar}
+                          fallbackText={op.nickname}
+                          size="md"
+                          showGoldBorder
+                        />
                         <div className="min-w-0">
                           <div className="text-xs sm:text-sm font-bold text-slate-100 truncate">
                             {op.nickname}

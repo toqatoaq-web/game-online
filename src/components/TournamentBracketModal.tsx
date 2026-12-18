@@ -25,6 +25,7 @@ import {
 import { getOrCreatePlayerId } from '../services/roomService';
 import { awardTournamentChampionBonus } from '../services/playerProfileService';
 import { soundEngine } from '../utils/soundEngine';
+import { PlayerAvatar } from './PlayerAvatar';
 
 interface Props {
   isOpen: boolean;
@@ -212,7 +213,12 @@ export const TournamentBracketModal: React.FC<Props> = ({
                   <Crown className="w-8 h-8 text-amber-300 mx-auto" />
                   <div className="text-xs font-bold text-amber-200">بطل البطولة المتوّج</div>
                   <div className="text-xl font-display font-bold text-white flex items-center justify-center gap-2">
-                    <span>{champion.avatar}</span>
+                    <PlayerAvatar
+                      avatar={champion.avatar}
+                      fallbackText={champion.name}
+                      size="md"
+                      showGoldBorder
+                    />
                     <span>{champion.name}</span>
                   </div>
                   <div className="text-xs text-emerald-300 font-semibold">
@@ -257,7 +263,16 @@ export const TournamentBracketModal: React.FC<Props> = ({
                           key={i}
                           className="rounded-lg bg-slate-950/75 border border-slate-800 px-2.5 py-2 text-xs flex items-center gap-1.5 truncate"
                         >
-                          <span className="shrink-0">{p ? p.avatar : '⏳'}</span>
+                          {p ? (
+                            <PlayerAvatar
+                              avatar={p.avatar}
+                              fallbackText={p.name}
+                              size="xs"
+                              showGoldBorder
+                            />
+                          ) : (
+                            <span className="shrink-0">⏳</span>
+                          )}
                           <span className={p ? 'text-slate-100 font-semibold truncate' : 'text-slate-500 italic truncate'}>
                             {p ? p.name : `مقعد #${i + 1}`}
                           </span>
@@ -337,7 +352,16 @@ export const TournamentBracketModal: React.FC<Props> = ({
                                       }`}
                                     >
                                       <span className="truncate flex items-center gap-1">
-                                        <span>{slot.p ? slot.p.avatar : '—'}</span>
+                                        {slot.p ? (
+                                          <PlayerAvatar
+                                            avatar={slot.p.avatar}
+                                            fallbackText={slot.p.name}
+                                            size="xs"
+                                            showGoldBorder
+                                          />
+                                        ) : (
+                                          <span>—</span>
+                                        )}
                                         <span className={slot.p ? 'truncate' : 'text-slate-500 italic'}>
                                           {slot.p
                                             ? slot.p.name

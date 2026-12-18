@@ -1,6 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
-  ArrowLeft,
   CheckCircle2,
   Clock,
   Eye,
@@ -32,6 +31,8 @@ import {
 import { awardMatchXp, recordRecentOpponents } from '../services/playerProfileService';
 import { reportTournamentMatchWinner } from '../services/tournamentService';
 import { FloatingSocialBanner, GameSocialDrawer } from './GameSocialDrawer';
+import { FloatingVoiceControls } from './FloatingVoiceControls';
+import { PlayerAvatar } from './PlayerAvatar';
 import { TournamentBracketModal } from './TournamentBracketModal';
 import { VictoryCelebrationCanvas } from './VictoryCelebrationCanvas';
 
@@ -685,27 +686,27 @@ export const GameShell: React.FC<Props> = ({
             : undefined
         }
       >
-        {/* Compact Game Top Bar (<= 48px) */}
+        {/* Compact Game Top Bar (<= 48px) with Always-Visible Exit Button */}
         <header
           className={`${
-            isCssRotated ? 'h-10 px-2' : 'h-12 px-2 sm:px-4'
-          } shrink-0 flex items-center justify-between gap-1.5 sm:gap-2 border-b border-amber-400/15 bg-slate-950/75 backdrop-blur-md z-20`}
+            isCssRotated ? 'h-11 px-2' : 'h-12 px-2 sm:px-4'
+          } relative z-30 shrink-0 flex items-center justify-between gap-1.5 sm:gap-2 border-b border-amber-400/15 bg-slate-950/85 backdrop-blur-md`}
         >
-          <div className="flex items-center gap-1 sm:gap-2 min-w-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={() => {
                 soundEngine.uiClick();
                 setShowExitConfirm(true);
               }}
-              aria-label="Back to Lobby"
-              className="min-h-[44px] min-w-[44px] px-1.5 sm:px-2 flex items-center justify-center gap-1 rounded-xl text-slate-300 hover:text-amber-200 hover:bg-white/5 cursor-pointer shrink-0"
+              aria-label="خروج من اللعبة"
+              className="shrink-0 min-h-[38px] sm:min-h-[42px] px-2.5 sm:px-3 flex items-center justify-center gap-1.5 rounded-xl border border-rose-400/40 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25 hover:border-rose-400/70 cursor-pointer shadow-sm"
             >
-              <ArrowLeft className="w-4 h-4" />
-              <span className="hidden sm:inline text-xs font-semibold">Lobby</span>
+              <LogOut className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 text-rose-300" />
+              <span className="text-[11px] sm:text-xs font-bold whitespace-nowrap">خروج</span>
             </button>
 
-            <h1 className="font-display text-xs sm:text-base font-bold text-amber-100 truncate">
+            <h1 className="font-display text-xs sm:text-base font-bold text-amber-100 truncate max-w-[92px] sm:max-w-[180px]">
               {title}
             </h1>
 
@@ -728,7 +729,7 @@ export const GameShell: React.FC<Props> = ({
             </div>
           )}
 
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1 min-w-0 overflow-x-auto custom-scroll py-0.5">
             {headerRightExtra}
 
             {config.isSpectator && (
@@ -848,7 +849,7 @@ export const GameShell: React.FC<Props> = ({
                   >
                     <div className="relative">
                       <div
-                        className={`w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-gradient-to-br ${tone} flex items-center justify-center text-[11px] font-bold transition-shadow ${
+                        className={`w-6 h-6 sm:w-7 sm:h-7 rounded-full overflow-hidden bg-gradient-to-br ${tone} flex items-center justify-center text-[11px] font-bold transition-shadow ${
                           isSpeaking
                             ? 'ring-2 ring-emerald-400 ring-offset-1 ring-offset-slate-950 shadow-[0_0_12px_rgba(52,211,153,0.9)]'
                             : isTurn
@@ -856,7 +857,12 @@ export const GameShell: React.FC<Props> = ({
                             : 'border border-white/25'
                         }`}
                       >
-                        {p.avatar || (p.name || 'P')[0].toUpperCase()}
+                        <PlayerAvatar
+                          avatar={p.avatar}
+                          fallbackText={p.name}
+                          size="fill"
+                          showGoldBorder={false}
+                        />
                       </div>
                       {hasMic && (
                         <span className="absolute -top-1 -left-1 w-3 h-3 rounded-full bg-emerald-500 border border-slate-950 flex items-center justify-center">
@@ -1114,10 +1120,31 @@ export const GameShell: React.FC<Props> = ({
           </div>
         )}
 
-        {/* Main Game Viewport */}
-        <main className="flex-1 min-h-0 w-full relative overflow-hidden flex flex-col">
-          {children}
-        </main>
+        {/* Main Game Viewport + Dedicated Non-Overlapping Right Voice Controls Rail */}
+        <div className="flex-1 min-h-0 w-full flex flex-row overflow-hidden relative">
+          <main className="flex-1 min-w-0 min-h-0 relative overflow-hidden flex flex-col">
+            {children}
+          </main>
+
+          <aside
+            aria-label="أدوات الصوت"
+            className="w-[54px] shrink-0 h-full flex flex-col items-center justify-center relative z-20 border-l border-amber-400/10 bg-slate-950/35"
+          >
+            <FloatingVoiceControls
+              docked
+              isCssRotated={isCssRotated}
+              zClassName="z-20"
+              roomCode={config.roomCode}
+              playerName={
+                room?.players?.[myId]?.name ||
+                config.playerNames[config.localPlayerIndex ?? 0] ||
+                config.playerNames[0] ||
+                'Player'
+              }
+              isOnlineRoom={config.mode === 'online' && Boolean(config.roomCode)}
+            />
+          </aside>
+        </div>
       </div>
       </GameShellSocialContext.Provider>
     </GameShellLandscapeContext.Provider>

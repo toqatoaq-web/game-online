@@ -78,7 +78,7 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
   const [deckMsg, setDeckMsg] = useState<string | null>(null);
   const [showModeModal, setShowModeModal] = useState(false);
   const [showTableCustomizer, setShowTableCustomizer] = useState(false);
-  const { tableFelt } = useCosmeticsPreferences();
+  const { tableFelt, handPreferences } = useCosmeticsPreferences();
 
   useEffect(() => subscribePlayerProfile(setProfile), []);
   const [passShieldOpen, setPassShieldOpen] = useState(false);
@@ -95,8 +95,9 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
     card?: PlayingCard,
     faceDown?: boolean
   ) => {
+    if (!handPreferences.koutchina) return;
     handCueIdRef.current += 1;
-    setHandCue({ id: handCueIdRef.current, action, actor, card, faceDown });
+    setHandCue({ id: handCueIdRef.current, game: 'koutchina', action, actor, card, faceDown });
   };
 
   const [state, setState] = useState<KoutchinaState>(() =>
@@ -1286,7 +1287,11 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
             </div>
           </div>
         )}
-        <RealisticCardHandOverlay cue={handCue} deckId={deckId} />
+        <RealisticCardHandOverlay
+          cue={handCue}
+          deckId={deckId}
+          enabled={handPreferences.koutchina}
+        />
         <TableCustomizerPopover
           isOpen={showTableCustomizer}
           onClose={() => setShowTableCustomizer(false)}

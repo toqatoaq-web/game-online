@@ -18,6 +18,8 @@ export interface FloatingVoiceControlsProps {
   playerName?: string;
   isOnlineRoom?: boolean;
   zClassName?: string;
+  docked?: boolean;
+  isCssRotated?: boolean;
 }
 
 const INITIAL_SNAPSHOT: VoiceChatSnapshot = {
@@ -35,6 +37,8 @@ export const FloatingVoiceControls: React.FC<FloatingVoiceControlsProps> = ({
   playerName = 'Player',
   isOnlineRoom = Boolean(roomCode),
   zClassName = 'z-50',
+  docked = false,
+  isCssRotated = false,
 }) => {
   const [snapshot, setSnapshot] = useState<VoiceChatSnapshot>(INITIAL_SNAPSHOT);
   // Starts Muted/Off so the first tap unlocks mobile browser audio inside a user gesture
@@ -216,11 +220,14 @@ export const FloatingVoiceControls: React.FC<FloatingVoiceControlsProps> = ({
     }
   };
 
+  const getAxisCoord = (e: React.PointerEvent<HTMLButtonElement>) =>
+    isCssRotated ? -e.clientX : e.clientY;
+
   const handleDragPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     dragStateRef.current = {
       active: true,
-      startY: e.clientY,
+      startY: getAxisCoord(e),
       startOffset: dragOffsetY,
       moved: false,
     };
@@ -228,12 +235,14 @@ export const FloatingVoiceControls: React.FC<FloatingVoiceControlsProps> = ({
 
   const handleDragPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (!dragStateRef.current.active) return;
-    const deltaY = e.clientY - dragStateRef.current.startY;
+    const deltaY = getAxisCoord(e) - dragStateRef.current.startY;
     if (Math.abs(deltaY) > 6) {
       dragStateRef.current.moved = true;
     }
     const maxOffset =
-      typeof window !== 'undefined' ? Math.max(80, Math.floor(window.innerHeight * 0.28)) : 140;
+      typeof window !== 'undefined'
+        ? Math.max(60, Math.floor((isCssRotated ? window.innerWidth : window.innerHeight) * 0.22))
+        : 120;
     const clamped = Math.max(-maxOffset, Math.min(maxOffset, dragStateRef.current.startOffset + deltaY));
     setDragOffsetY(clamped);
   };
@@ -264,16 +273,24 @@ export const FloatingVoiceControls: React.FC<FloatingVoiceControlsProps> = ({
       </div>
 
       <div
-        className={`fixed right-2 top-1/2 -translate-y-1/2 ${zClassName} flex flex-col items-center gap-3 pointer-events-none`}
-        style={{
-          right: 'calc(env(safe-area-inset-right, 0px) + 8px)',
-          marginTop: `${dragOffsetY}px`,
-        }}
+        className={
+          docked
+            ? `relative ${zClassName} flex flex-col items-center gap-3 pointer-events-none`
+            : `fixed right-2 top-1/2 -translate-y-1/2 ${zClassName} flex flex-col items-center gap-3 pointer-events-none`
+        }
+        style={
+          docked
+            ? { transform: `translateY(${dragOffsetY}px)` }
+            : {
+                right: 'calc(env(safe-area-inset-right, 0px) + 8px)',
+                marginTop: `${dragOffsetY}px`,
+              }
+        }
       >
         {toastMsg && (
           <div
             dir="rtl"
-            className="pointer-events-auto absolute right-14 top-1/2 -translate-y-1/2 w-max max-w-[230px] rounded-xl border border-amber-400/45 bg-slate-950/95 px-3 py-2 text-[11px] font-semibold text-amber-100 shadow-2xl backdrop-blur-md text-right"
+            className="pointer-events-auto absolute right-full mr-2 top-1/2 -translate-y-1/2 w-max max-w-[210px] rounded-xl border border-amber-400/45 bg-slate-950/95 px-3 py-2 text-[11px] font-semibold text-amber-100 shadow-2xl backdrop-blur-md text-right z-50"
           >
             {toastMsg}
           </div>

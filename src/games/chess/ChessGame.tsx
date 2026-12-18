@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUpDown, Box, Clock, Eye, RotateCw, Sparkles, Trophy } from 'lucide-react';
 import { GameLaunchConfig, RoomData } from '../../types/game';
 import { GameShell } from '../../components/GameShell';
+import { CardHandCue, RealisticCardHandOverlay } from '../../components/RealisticCardHandOverlay';
 import { TableCustomizerPopover } from '../../components/TableCustomizerPopover';
 import { useElementSize } from '../../hooks/useElementSize';
+import { useCosmeticsPreferences } from '../../services/cosmeticsService';
 import { soundEngine } from '../../utils/soundEngine';
 import { generateMatchId, getOrCreatePlayerId, subscribeToRoom, updateRoomState } from '../../services/roomService';
 import { normalizeChessState } from '../../services/gameStateNormalizer';
@@ -72,6 +74,9 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
   const [selectedSq, setSelectedSq] = useState<{ row: number; col: number } | null>(null);
   const [pendingPromo, setPendingPromo] = useState<ChessMove[] | null>(null);
   const [showFxModal, setShowFxModal] = useState(false);
+  const { handPreferences } = useCosmeticsPreferences();
+  const [handCue, setHandCue] = useState<CardHandCue | null>(null);
+  const handCueIdRef = useRef(0);
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -79,6 +84,41 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
   const { ref: boardWrapRef, width: wrapW, height: wrapH } = useElementSize<HTMLDivElement>();
   const boardSize =
     wrapW > 0 && wrapH > 0 ? Math.floor(Math.min(wrapW, wrapH) * (is3D ? 0.94 : 1)) : 0;
+
+  const triggerChessHand = useCallback(
+    (
+      move: { toRow: number; toCol: number },
+      piece: { color: PieceColor; type: PieceType } | null | undefined,
+      actor: 'self' | 'opponent'
+    ) => {
+      if (!handPreferences.chess || !piece) return;
+      const visRow = flipped ? 7 - move.toRow : move.toRow;
+      const visCol = flipped ? 7 - move.toCol : move.toCol;
+      const sizePx = boardSize || Math.min(wrapW || 420, wrapH || 420);
+      const targetXPct =
+        wrapW > 0
+          ? 50 + (((visCol + 0.5) / 8 - 0.5) * sizePx * 100) / wrapW
+          : ((visCol + 0.5) / 8) * 100;
+      const targetYPct =
+        wrapH > 0
+          ? 50 + (((visRow + 0.5) / 8 - 0.5) * sizePx * 100) / wrapH
+          : ((visRow + 0.5) / 8) * 100;
+      handCueIdRef.current += 1;
+      setHandCue({
+        id: handCueIdRef.current,
+        game: 'chess',
+        action: 'place',
+        actor,
+        chessPiece: {
+          color: piece.color,
+          type: piece.type,
+        },
+        targetXPct,
+        targetYPct,
+      });
+    },
+    [handPreferences.chess, flipped, boardSize, wrapW, wrapH]
+  );
 
   const myColor: PieceColor =
     config.mode === 'online'
@@ -182,6 +222,18 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
       const needsInitialSync = !isRoomSyncedRef.current;
       const needsSpectatorInit = Boolean(config.isSpectator && !spectatorHydratedRef.current);
       if (needsInitialSync || needsSpectatorInit || incoming.turnId > stateRef.current.turnId) {
+        if (
+          !needsInitialSync &&
+          !needsSpectatorInit &&
+          incoming.turnId > stateRef.current.turnId &&
+          incoming.lastMove
+        ) {
+          const movedPiece =
+            incoming.board[incoming.lastMove.toRow]?.[incoming.lastMove.toCol] ?? null;
+          if (movedPiece && movedPiece.color !== myColor) {
+            triggerChessHand(incoming.lastMove, movedPiece, 'opponent');
+          }
+        }
         spectatorHydratedRef.current = true;
         isRoomSyncedRef.current = true;
         setIsRoomSynced(true);
@@ -198,6 +250,8 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
     config.isSpectator,
     config.matchId,
     config.chessTimeControl,
+    myColor,
+    triggerChessHand,
   ]);
 
   const matchXpAwardedRef = useRef(false);
@@ -299,6 +353,21 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
 
   const applyMove = useCallback(
     (move: ChessMove) => {
+      const movingPiece = stateRef.current.board[move.fromRow]?.[move.fromCol] ?? null;
+      const resolvedPiece = movingPiece
+        ? { color: movingPiece.color, type: move.promotion || movingPiece.type }
+        : null;
+      const actor: 'self' | 'opponent' =
+        config.mode === 'ai'
+          ? movingPiece?.color === 'b'
+            ? 'opponent'
+            : 'self'
+          : config.mode === 'online'
+          ? movingPiece?.color === myColor
+            ? 'self'
+            : 'opponent'
+          : 'self';
+      triggerChessHand(move, resolvedPiece, actor);
       const next = executeChessMove(stateRef.current, move);
       if (move.captured || move.isEnPassant) soundEngine.chessCapture();
       else soundEngine.chessTap();
@@ -310,7 +379,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
       setState(next);
       syncOnline(next);
     },
-    [syncOnline]
+    [syncOnline, config.mode, myColor, triggerChessHand]
   );
 
   // AI Turn automation
@@ -538,7 +607,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
           {/* 3D / 2D Perspective Chessboard (ResizeObserver scaled) */}
           <div
             ref={boardWrapRef}
-            className="flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden py-1"
+            className="flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden py-1 relative"
             style={{ perspective: is3D ? '1050px' : 'none' }}
           >
             <div
@@ -637,6 +706,7 @@ export const ChessGame: React.FC<Props> = ({ config, onExit }) => {
                 )}
               </div>
             </div>
+            <RealisticCardHandOverlay cue={handCue} enabled={handPreferences.chess} />
           </div>
 
           {renderPlayerBar(bottomColor)}

@@ -104,7 +104,9 @@ function computeTargetPoolCamera(
   isSimulating: boolean,
   ballInHand: boolean
 ): CameraTransform {
-  const baseScale = Math.min(cssW / FULL_W, cssH / FULL_H);
+  const padW = Math.max(120, cssW - 10);
+  const padH = Math.max(100, cssH - 10);
+  const baseScale = Math.min(padW / FULL_W, padH / FULL_H);
   if (
     zoomMode === 'full' ||
     isSimulating ||
@@ -446,7 +448,7 @@ export const PoolGame: React.FC<Props> = ({ config, onExit }) => {
   const { tableFelt } = useCosmeticsPreferences();
   const [showTableCustomizer, setShowTableCustomizer] = useState(false);
   const [showArmory, setShowArmory] = useState(false);
-  const [cameraMode, setCameraMode] = useState<'close' | 'full'>('close');
+  const [cameraMode, setCameraMode] = useState<'close' | 'full'>('full');
   const [spinUi, setSpinUi] = useState<SpinOffset>({ x: 0, y: 0 });
   const [showSpinPad, setShowSpinPad] = useState(false);
 

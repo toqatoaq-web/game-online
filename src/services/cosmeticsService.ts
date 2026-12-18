@@ -8,6 +8,8 @@ export type DiceSkinId =
   | 'walnutBrass'
   | 'mahoganyCrown';
 export type VictoryFxId = 'fireworks' | 'coins' | 'crowns';
+export type HandFeatureGameId = 'koutchina' | 'chess' | 'domino';
+export type HandPreferences = Record<HandFeatureGameId, boolean>;
 
 export interface TableFeltSpec {
   id: TableFeltId;
@@ -54,6 +56,7 @@ export interface VictoryFxSpec {
 const FELT_STORAGE_KEY = 'app_table_felt';
 const DICE_STORAGE_KEY = 'app_dice_skin';
 const VICTORY_FX_STORAGE_KEY = 'app_victory_fx';
+const HAND_PREFS_STORAGE_KEY = 'app_hand_feature_prefs_v1';
 const COSMETICS_EVENT = 'majlis-cosmetics-changed';
 
 export const TABLE_FELT_PRESETS: TableFeltSpec[] = [
@@ -295,16 +298,50 @@ export function saveVictoryFxId(id: VictoryFxId): void {
   writeStorage(VICTORY_FX_STORAGE_KEY, id);
 }
 
+const DEFAULT_HAND_PREFS: HandPreferences = {
+  koutchina: true,
+  chess: true,
+  domino: true,
+};
+
+export function loadHandPreferences(): HandPreferences {
+  const raw = readStorage(HAND_PREFS_STORAGE_KEY);
+  if (!raw) return { ...DEFAULT_HAND_PREFS };
+  try {
+    const parsed = JSON.parse(raw) as Partial<HandPreferences>;
+    return {
+      koutchina: typeof parsed.koutchina === 'boolean' ? parsed.koutchina : true,
+      chess: typeof parsed.chess === 'boolean' ? parsed.chess : true,
+      domino: typeof parsed.domino === 'boolean' ? parsed.domino : true,
+    };
+  } catch {
+    return { ...DEFAULT_HAND_PREFS };
+  }
+}
+
+export function saveHandPreference(gameId: HandFeatureGameId, enabled: boolean): HandPreferences {
+  const next: HandPreferences = {
+    ...loadHandPreferences(),
+    [gameId]: enabled,
+  };
+  writeStorage(HAND_PREFS_STORAGE_KEY, JSON.stringify(next));
+  return next;
+}
+
 export function useCosmeticsPreferences() {
   const [tableFeltId, setTableFeltId] = useState<TableFeltId>(() => loadTableFeltId());
   const [diceSkinId, setDiceSkinId] = useState<DiceSkinId>(() => loadDiceSkinId());
   const [victoryFxId, setVictoryFxId] = useState<VictoryFxId>(() => loadVictoryFxId());
+  const [handPreferences, setHandPreferences] = useState<HandPreferences>(() =>
+    loadHandPreferences()
+  );
 
   useEffect(() => {
     const sync = () => {
       setTableFeltId(loadTableFeltId());
       setDiceSkinId(loadDiceSkinId());
       setVictoryFxId(loadVictoryFxId());
+      setHandPreferences(loadHandPreferences());
     };
     window.addEventListener(COSMETICS_EVENT, sync);
     window.addEventListener('storage', sync);
@@ -330,6 +367,11 @@ export function useCosmeticsPreferences() {
     setVictoryFxId: (id: VictoryFxId) => {
       setVictoryFxId(id);
       saveVictoryFxId(id);
+    },
+    handPreferences,
+    setHandEnabled: (gameId: HandFeatureGameId, enabled: boolean) => {
+      const next = saveHandPreference(gameId, enabled);
+      setHandPreferences(next);
     },
   };
 }

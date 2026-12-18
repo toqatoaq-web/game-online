@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Layers, Palette, SkipForward, Trophy } from 'lucide-react';
 import { GameLaunchConfig, RoomData } from '../../types/game';
 import { GameShell } from '../../components/GameShell';
+import { CardHandCue, RealisticCardHandOverlay } from '../../components/RealisticCardHandOverlay';
 import { TableCustomizerPopover } from '../../components/TableCustomizerPopover';
 import { useElementSize } from '../../hooks/useElementSize';
 import { useCosmeticsPreferences, WOVEN_BAIZE_GRAIN_CSS } from '../../services/cosmeticsService';
@@ -117,8 +118,33 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
   stateRef.current = state;
 
   const [showTableCustomizer, setShowTableCustomizer] = useState(false);
-  const { tableFelt } = useCosmeticsPreferences();
+  const { tableFelt, handPreferences } = useCosmeticsPreferences();
   const { ref: boardBoxRef, width: boxW, height: boxH } = useElementSize<HTMLDivElement>();
+  const [handCue, setHandCue] = useState<CardHandCue | null>(null);
+  const handCueIdRef = useRef(0);
+
+  const triggerDominoHand = useCallback(
+    (
+      action: 'place' | 'draw',
+      actor: 'self' | 'opponent',
+      tile?: DominoTile,
+      side?: 'left' | 'right'
+    ) => {
+      if (!handPreferences.domino) return;
+      handCueIdRef.current += 1;
+      setHandCue({
+        id: handCueIdRef.current,
+        game: 'domino',
+        action,
+        actor,
+        dominoTile: tile ? { a: tile.a, b: tile.b } : undefined,
+        faceDown: action === 'draw' || !tile,
+        targetXPct: side === 'left' ? 38 : side === 'right' ? 62 : 50,
+        targetYPct: 50,
+      });
+    },
+    [handPreferences.domino]
+  );
 
   const spawnScorePopup = useCallback(
     (points: number, playerIndex: 0 | 1, side?: 'left' | 'right') => {
@@ -299,6 +325,35 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       const needsInitialSync = !isRoomSyncedRef.current;
       const needsSpectatorInit = Boolean(config.isSpectator && !spectatorHydratedRef.current);
       if (needsInitialSync || needsSpectatorInit || incoming.turnId > stateRef.current.turnId) {
+        if (!needsInitialSync && !needsSpectatorInit && incoming.turnId > stateRef.current.turnId) {
+          const prev = stateRef.current;
+          if (prev.currentPlayer !== viewerPlayer) {
+            const prevChain = Array.isArray(prev.chain) ? prev.chain : [];
+            const nextChain = Array.isArray(incoming.chain) ? incoming.chain : [];
+            if (nextChain.length > prevChain.length) {
+              const placedRight =
+                prevChain.length === 0 ||
+                nextChain[nextChain.length - 1]?.tile?.id !== prevChain[prevChain.length - 1]?.tile?.id;
+              const placedNode = placedRight
+                ? nextChain[nextChain.length - 1]
+                : nextChain[0];
+              if (placedNode?.tile) {
+                triggerDominoHand(
+                  'place',
+                  'opponent',
+                  placedNode.tile,
+                  placedRight ? 'right' : 'left'
+                );
+              }
+            } else if (
+              Array.isArray(incoming.boneyard) &&
+              Array.isArray(prev.boneyard) &&
+              incoming.boneyard.length < prev.boneyard.length
+            ) {
+              triggerDominoHand('draw', 'opponent');
+            }
+          }
+        }
         spectatorHydratedRef.current = true;
         isRoomSyncedRef.current = true;
         setIsRoomSynced(true);
@@ -325,7 +380,9 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
     config.playerNames,
     ruleset,
     targetScore,
+    viewerPlayer,
     spawnScorePopup,
+    triggerDominoHand,
   ]);
 
   const snakeLayout = useMemo(
@@ -358,6 +415,10 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       soundEngine.dominoClack();
       const prev = stateRef.current;
       const mover = prev.currentPlayer;
+      const playedTile = prev.hands[mover]?.[tileIdx];
+      if (playedTile) {
+        triggerDominoHand('place', 'self', playedTile, side);
+      }
       const next = playDominoTile(prev, tileIdx, side, config.playerNames);
       const gained = next.scores[mover] - prev.scores[mover];
       if (gained > 0 && ruleset === 'allFives') {
@@ -372,7 +433,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
         setLocalPassCurtain(true);
       }
     },
-    [config.playerNames, config.mode, ruleset, spawnScorePopup, syncOnline]
+    [config.playerNames, config.mode, ruleset, spawnScorePopup, syncOnline, triggerDominoHand]
   );
 
   const handleSelectHandTile = (idx: number) => {
@@ -397,6 +458,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
   const handleDraw = () => {
     if (!isHumanTurn || safeBoneyard.length === 0 || ruleset === 'block') return;
     soundEngine.dominoClack();
+    triggerDominoHand('draw', 'self');
     const next = drawFromBoneyard(state, config.playerNames);
     setState(next);
     syncOnline(next);
@@ -426,6 +488,10 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
       const act = chooseAIDominoAction(prev, config.difficulty);
       if (act.type === 'play') {
         soundEngine.dominoClack();
+        const aiTile = prev.hands[1]?.[act.tileIndex];
+        if (aiTile) {
+          triggerDominoHand('place', 'opponent', aiTile, act.side);
+        }
         const next = playDominoTile(prev, act.tileIndex, act.side, config.playerNames);
         const gained = next.scores[1] - prev.scores[1];
         if (gained > 0 && ruleset === 'allFives') {
@@ -435,6 +501,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
         setState(next);
       } else if (act.type === 'draw') {
         soundEngine.dominoClack();
+        triggerDominoHand('draw', 'opponent');
         setState(drawFromBoneyard(prev, config.playerNames));
       } else {
         const next = passDominoTurn(prev, config.playerNames);
@@ -444,7 +511,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
     }, 620);
 
     return () => clearTimeout(t);
-  }, [config.mode, config.difficulty, config.playerNames, ruleset, spawnScorePopup, state, hasRoundWinner, hasMatchWinner]);
+  }, [config.mode, config.difficulty, config.playerNames, ruleset, spawnScorePopup, state, hasRoundWinner, hasMatchWinner, triggerDominoHand]);
 
   const handleNextRound = () => {
     soundEngine.uiClick();
@@ -648,6 +715,7 @@ export const DominoGame: React.FC<Props> = ({ config, onExit }) => {
               Right
             </button>
           )}
+          <RealisticCardHandOverlay cue={handCue} enabled={handPreferences.domino} />
         </div>
 
         {/* Bottom Hand Tray + Draw/Pass Action */}

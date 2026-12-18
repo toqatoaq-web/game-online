@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Award, Gift, Settings, Trophy, Volume2, VolumeX } from 'lucide-react';
+import { Award, Gift, Trophy, Volume2, VolumeX } from 'lucide-react';
 import { GameCatalogItem, GameLaunchConfig } from './types/game';
 import { soundEngine } from './utils/soundEngine';
-import { isFirebaseConfigured, isFirebaseConnected, peekRoom } from './services/roomService';
+import { isFirebaseConnected, peekRoom } from './services/roomService';
 import { peekTournament } from './services/tournamentService';
 import {
   PlayerProfile,
@@ -18,11 +18,11 @@ import { useAppUpdate } from './hooks/useAppUpdate';
 import { FirebaseConfigModal } from './components/FirebaseConfigModal';
 import { ModeSelectorModal } from './components/ModeSelectorModal';
 import { MultiplayerModal } from './components/MultiplayerModal';
+import { PlayerAvatar } from './components/PlayerAvatar';
 import { PlayerProfileModal } from './components/PlayerProfileModal';
 import { LeaderboardModal } from './components/LeaderboardModal';
 import { DailyRewardModal } from './components/DailyRewardModal';
 import { QuestsAndBadgesModal } from './components/QuestsAndBadgesModal';
-import { FloatingVoiceControls } from './components/FloatingVoiceControls';
 import { PoolGame } from './games/pool/PoolGame';
 import { Tawla31Game } from './games/tawla31/Tawla31Game';
 import { KoutchinaGame } from './games/koutchina/KoutchinaGame';
@@ -150,7 +150,6 @@ export default function App() {
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
   const { updateAvailable, isUpdating, applyUpdate } = useAppUpdate(profile.playerId);
 
-  const firebaseConfigured = firebaseReady || isFirebaseConfigured();
   const levelProgress = getLevelProgress(profile.xp);
   const dailyStatus = getDailyRewardStatus(profile);
   const equippedTitleLabel = getEquippedTitleLabel(profile);
@@ -251,16 +250,7 @@ export default function App() {
         break;
     }
 
-    return (
-      <>
-        {gameScreen}
-        <FloatingVoiceControls
-          roomCode={activeLaunch.roomCode}
-          playerName={localPlayerName}
-          isOnlineRoom={activeLaunch.mode === 'online' && Boolean(activeLaunch.roomCode)}
-        />
-      </>
-    );
+    return <>{gameScreen}</>;
   }
 
   return (
@@ -296,7 +286,12 @@ export default function App() {
             aria-label={`Player Profile: ${profile.nickname}, Level ${levelProgress.level}`}
             className="min-h-[44px] px-2 sm:px-3 rounded-xl border border-amber-400/35 bg-slate-900/80 hover:border-amber-400/65 flex items-center gap-2 cursor-pointer max-w-[148px] sm:max-w-[200px]"
           >
-            <span className="text-base sm:text-lg leading-none shrink-0">{profile.avatar}</span>
+            <PlayerAvatar
+              avatar={profile.avatar}
+              fallbackText={profile.nickname}
+              size="sm"
+              showGoldBorder
+            />
             <div className="flex flex-col items-start min-w-0 flex-1">
               <div className="flex items-center gap-1.5 w-full min-w-0">
                 <span className="text-[11px] sm:text-xs font-bold text-amber-200 font-mono-tabular shrink-0">
@@ -388,21 +383,6 @@ export default function App() {
             <Trophy className="w-4 h-4 text-amber-300 shrink-0" />
             <span className="hidden xl:inline text-xs font-semibold">المتصدرين</span>
           </button>
-
-          {!firebaseConfigured && (
-            <button
-              type="button"
-              onClick={() => {
-                soundEngine.uiClick();
-                setShowFirebaseModal(true);
-              }}
-              aria-label="Server Settings"
-              className="min-h-[44px] px-2.5 sm:px-3 rounded-xl border border-slate-700/80 bg-slate-900/70 text-xs font-medium text-slate-200 hover:border-amber-400/45 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-            >
-              <Settings className="w-4 h-4 text-amber-300" />
-              <span className="hidden md:inline">Server Settings</span>
-            </button>
-          )}
 
           <button
             type="button"
@@ -534,6 +514,7 @@ export default function App() {
         profile={profile}
         onClose={() => setShowProfileModal(false)}
         onOpenQuestsAndBadges={() => setShowQuestsModal(true)}
+        onOpenServerSettings={() => setShowFirebaseModal(true)}
       />
 
       <QuestsAndBadgesModal

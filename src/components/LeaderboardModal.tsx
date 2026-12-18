@@ -5,6 +5,7 @@ import {
   fetchTopPlayersLeaderboard,
 } from '../services/playerProfileService';
 import { soundEngine } from '../utils/soundEngine';
+import { PlayerAvatar } from './PlayerAvatar';
 
 interface Props {
   isOpen: boolean;
@@ -112,7 +113,12 @@ export const LeaderboardModal: React.FC<Props> = ({
                     >
                       {getRankBadge(idx)}
                     </span>
-                    <span className="text-xl leading-none shrink-0">{entry.avatar}</span>
+                    <PlayerAvatar
+                      avatar={entry.avatar}
+                      fallbackText={entry.nickname}
+                      size="md"
+                      showGoldBorder
+                    />
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span className="text-xs sm:text-sm font-bold text-slate-100 truncate">

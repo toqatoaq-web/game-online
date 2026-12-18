@@ -24,6 +24,39 @@ export const COINS_WIN_REWARD = 75;
 export const COINS_MATCH_REWARD = 20;
 export const DAILY_REWARD_SCHEDULE = [100000, 200000, 500000, 1000000] as const;
 
+export interface CharacterAvatarDef {
+  id: string;
+  nameAr: string;
+  nameEn: string;
+  imageUrl: string;
+}
+
+export const CHARACTER_AVATARS: readonly CharacterAvatarDef[] = [
+  { id: 'tawla_master', nameAr: 'أستاذ الطاولة', nameEn: 'Tawla Master', imageUrl: '/avatars/tawla_master.webp' },
+  { id: 'pool_pro', nameAr: 'قناص البلياردو', nameEn: 'Pool Pro', imageUrl: '/avatars/pool_pro.webp' },
+  { id: 'pharaoh_queen', nameAr: 'الملكة الفرعونية', nameEn: 'Pharaoh Queen', imageUrl: '/avatars/pharaoh_queen.webp' },
+  { id: 'card_shark', nameAr: 'مخادع الكوتشينة', nameEn: 'Card Shark', imageUrl: '/avatars/card_shark.webp' },
+  { id: 'grandmaster', nameAr: 'أستاذة الشطرنج', nameEn: 'Grandmaster', imageUrl: '/avatars/grandmaster.webp' },
+  { id: 'ludo_star', nameAr: 'نجمة الليدو', nameEn: 'Ludo Star', imageUrl: '/avatars/ludo_star.webp' },
+  { id: 'domino_king', nameAr: 'ملك الدومينو', nameEn: 'Domino King', imageUrl: '/avatars/domino_king.webp' },
+  { id: 'cyber_cue', nameAr: 'لاعبة البلياردو السيبرانية', nameEn: 'Cyber Cue', imageUrl: '/avatars/cyber_cue.webp' },
+  { id: 'royal_sultan', nameAr: 'السلطان الملكي', nameEn: 'Royal Sultan', imageUrl: '/avatars/royal_sultan.webp' },
+  { id: 'strategist', nameAr: 'المخطط الذكي', nameEn: 'Strategist', imageUrl: '/avatars/strategist.webp' },
+  { id: 'card_queen', nameAr: 'ملكة الكوتشينة', nameEn: 'Card Queen', imageUrl: '/avatars/card_queen.webp' },
+  { id: 'backgammon_pro', nameAr: 'محترف الطاولة 31', nameEn: 'Backgammon Pro', imageUrl: '/avatars/backgammon_pro.webp' },
+] as const;
+
+export const DEFAULT_AVATAR_ID = 'tawla_master';
+
+const CHARACTER_AVATAR_MAP = new Map<string, CharacterAvatarDef>(
+  CHARACTER_AVATARS.map((a) => [a.id, a])
+);
+
+export function getCharacterAvatarById(avatar?: string | null): CharacterAvatarDef | null {
+  if (!avatar || typeof avatar !== 'string') return null;
+  return CHARACTER_AVATAR_MAP.get(avatar.trim()) ?? null;
+}
+
 export const PLAYER_AVATARS = ['👑', '🦁', '🦅', '💎', '♟️', '🎱', '🎲', '🌙'] as const;
 
 const PROFILE_STORAGE_KEY = 'majlis_player_profile_v1';
@@ -347,7 +380,7 @@ function createDefaultProfile(playerId: string): PlayerProfile {
   return {
     playerId,
     nickname: 'Player 1',
-    avatar: '👑',
+    avatar: DEFAULT_AVATAR_ID,
     xp: 0,
     level: 1,
     coins: COINS_STARTING_BALANCE,
@@ -753,7 +786,7 @@ export async function updatePlayerIdentity(
 ): Promise<PlayerProfile> {
   const current = loadPlayerProfile();
   const cleanName = nickname.trim().slice(0, 18) || 'Player 1';
-  const cleanAvatar = avatar.trim() || '👑';
+  const cleanAvatar = avatar.trim() || DEFAULT_AVATAR_ID;
   const next: PlayerProfile = {
     ...current,
     nickname: cleanName,
@@ -772,7 +805,7 @@ export async function createNewPlayerCharacter(
   savePoolCareerStats({ ballsPocketed: 0, wins: 0 });
   saveEquippedCueId(CUE_ARMORY[0].id);
   const cleanName = nickname.trim().slice(0, 18) || 'Player 1';
-  const cleanAvatar = avatar.trim() || '👑';
+  const cleanAvatar = avatar.trim() || DEFAULT_AVATAR_ID;
   const unlockedCues = collectCurrentUnlockedCues(0, 0);
   const unlockedBoards = [...DEFAULT_UNLOCKED_BOARDS];
   const unlockedItems = Array.from(
@@ -1166,7 +1199,7 @@ export async function fetchTopPlayersLeaderboard(maxCount = 20): Promise<Leaderb
   const toEntry = (p: Partial<PlayerProfile>, id: string): LeaderboardEntry => ({
     playerId: p.playerId || id,
     nickname: typeof p.nickname === 'string' && p.nickname.trim() ? p.nickname.trim() : 'Player',
-    avatar: typeof p.avatar === 'string' && p.avatar.trim() ? p.avatar : '👑',
+    avatar: typeof p.avatar === 'string' && p.avatar.trim() ? p.avatar : DEFAULT_AVATAR_ID,
     xp: Math.max(0, Math.floor(Number(p.xp) || 0)),
     level: calculateLevel(Number(p.xp) || 0),
     totalWins: Math.max(0, Math.floor(Number(p.totalWins) || 0)),
