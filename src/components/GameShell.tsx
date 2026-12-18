@@ -17,6 +17,8 @@ import {
 import { GameId, GameLaunchConfig, RoomData, RoomPlayer } from '../types/game';
 import { soundEngine } from '../utils/soundEngine';
 import {
+  forfeitOnlineRoom,
+  forfeitOnlineRoomBeacon,
   getOrCreatePlayerId,
   RECONNECT_GRACE_MS,
   resetRoomForRematch,
@@ -27,7 +29,8 @@ import {
   touchHeartbeat,
   VoicePeerState,
 } from '../services/roomService';
-import { recordRecentOpponents } from '../services/playerProfileService';
+import { awardMatchXp, recordRecentOpponents } from '../services/playerProfileService';
+import { reportTournamentMatchWinner } from '../services/tournamentService';
 import { FloatingSocialBanner, GameSocialDrawer } from './GameSocialDrawer';
 import { TournamentBracketModal } from './TournamentBracketModal';
 import { VictoryCelebrationCanvas } from './VictoryCelebrationCanvas';
@@ -146,7 +149,13 @@ export const GameShell: React.FC<Props> = ({
   const recordedOpponentsRef = useRef<boolean>(false);
   const activeMatchIdRef = useRef<string | null>(config.matchId || null);
   const isRoomSyncedRef = useRef<boolean>(config.mode !== 'online');
+  const roomRef = useRef<RoomData | null>(null);
+  const bothConnectedInMatchRef = useRef<boolean>(false);
+  const oppDisconnectedSinceRef = useRef<Record<string, number>>({});
+  const forfeitClaimSentRef = useRef<string | null>(null);
+  const forfeitXpHandledRef = useRef<string | null>(null);
 
+  roomRef.current = room;
   const isCssRotated = landscapeMode && isPortraitViewport;
 
   // Auto Screen Wake Lock while inside any game, released automatically on Lobby exit
@@ -383,6 +392,103 @@ export const GameShell: React.FC<Props> = ({
     }
   }, [config.mode, config.roomCode, config.isHost, isRoomSynced, room]);
 
+  // Reset active-match tracking when a new match/rematch begins or room leaves playing state
+  useEffect(() => {
+    bothConnectedInMatchRef.current = false;
+    oppDisconnectedSinceRef.current = {};
+    forfeitClaimSentRef.current = null;
+    forfeitXpHandledRef.current = null;
+  }, [config.roomCode, room?.matchId, room?.rematchCount]);
+
+  // Monitor active online opponent connection: after both players are synced & connected in an active match,
+  // if an opponent disconnects continuously for >= 6s (measured locally, zero clock-skew), declare remaining player winner.
+  useEffect(() => {
+    if (config.mode !== 'online' || !config.roomCode || config.isSpectator || !isRoomSynced || !room) {
+      return;
+    }
+    if (room.status !== 'playing' || room.gameState === null) {
+      bothConnectedInMatchRef.current = false;
+      oppDisconnectedSinceRef.current = {};
+      return;
+    }
+
+    const myId = getOrCreatePlayerId();
+    const players = Object.values(room.players || {}).sort((a, b) => a.seatIndex - b.seatIndex);
+    if (players.length < 2) return;
+
+    if (players.every((p) => p.connected)) {
+      bothConnectedInMatchRef.current = true;
+      oppDisconnectedSinceRef.current = {};
+      return;
+    }
+
+    if (!bothConnectedInMatchRef.current) return;
+
+    const now = Date.now();
+    for (const p of players) {
+      if (p.id === myId) continue;
+      if (!p.connected) {
+        if (!oppDisconnectedSinceRef.current[p.id]) {
+          oppDisconnectedSinceRef.current[p.id] = now;
+        }
+      } else {
+        delete oppDisconnectedSinceRef.current[p.id];
+      }
+    }
+
+    const mySeat = room.players?.[myId]?.seatIndex ?? (config.localPlayerIndex ?? 0);
+    const connectedPlayers = players.filter((p) => p.connected);
+    const isDesignatedClaimer =
+      connectedPlayers.length > 0 && connectedPlayers[0].id === myId;
+    if (!isDesignatedClaimer) return;
+
+    const iv = window.setInterval(() => {
+      if (!bothConnectedInMatchRef.current || roomRef.current?.status !== 'playing') return;
+      const matchKey = roomRef.current?.matchId || activeMatchIdRef.current || 'active';
+      if (forfeitClaimSentRef.current === matchKey) return;
+
+      const checkNow = Date.now();
+      for (const [oppId, since] of Object.entries(oppDisconnectedSinceRef.current)) {
+        if (checkNow - since >= 6000) {
+          const opp = roomRef.current?.players?.[oppId];
+          if (opp && !opp.connected) {
+            forfeitClaimSentRef.current = matchKey;
+            void forfeitOnlineRoom(config.roomCode!, {
+              leavingPlayerId: oppId,
+              leavingName: opp.name,
+              winnerSeat: mySeat,
+            });
+            break;
+          }
+        }
+      }
+    }, 1000);
+
+    return () => window.clearInterval(iv);
+  }, [config.mode, config.roomCode, config.isSpectator, config.localPlayerIndex, isRoomSynced, room]);
+
+  // Send immediate forfeit beacon if a player closes tab/browser mid-match after both connected
+  useEffect(() => {
+    if (config.mode !== 'online' || !config.roomCode || config.isSpectator) return;
+    const roomCode = config.roomCode;
+    const onPageHide = () => {
+      if (
+        isRoomSyncedRef.current &&
+        bothConnectedInMatchRef.current &&
+        roomRef.current?.status === 'playing'
+      ) {
+        const myId = getOrCreatePlayerId();
+        const myName =
+          roomRef.current?.players?.[myId]?.name ||
+          config.playerNames[config.localPlayerIndex ?? 0] ||
+          'Player';
+        forfeitOnlineRoomBeacon(roomCode, myId, myName);
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => window.removeEventListener('pagehide', onPageHide);
+  }, [config.mode, config.roomCode, config.isSpectator, config.playerNames, config.localPlayerIndex]);
+
   useEffect(() => {
     if (!latestBubble) return;
     const timer = setTimeout(() => setLatestBubble(null), 3200);
@@ -444,8 +550,68 @@ export const GameShell: React.FC<Props> = ({
     : [];
   const myId = getOrCreatePlayerId();
   const me = room?.players?.[myId];
+  const mySeat = me?.seatIndex ?? (config.localPlayerIndex ?? 0);
   const rematchVotes = onlinePlayers.filter((p) => p.wantsRematch).length;
   const activeSeat = deriveActiveSeat(room);
+
+  let forfeitInfo: { loserSeat: number; loserName: string; didIWin: boolean } | null = null;
+  if (
+    config.mode === 'online' &&
+    !config.isSpectator &&
+    isRoomSynced &&
+    room?.status === 'finished' &&
+    typeof room.endReason === 'string' &&
+    room.endReason.startsWith('forfeit:') &&
+    (!activeMatchIdRef.current || !room.matchId || room.matchId === activeMatchIdRef.current)
+  ) {
+    const parts = room.endReason.split(':');
+    const parsedLoserSeat = Number(parts[1]);
+    const rawName = parts.slice(2).join(':');
+    let decodedName = 'الخصم';
+    if (rawName) {
+      try {
+        decodedName = decodeURIComponent(rawName);
+      } catch {
+        decodedName = rawName;
+      }
+    }
+    forfeitInfo = {
+      loserSeat: Number.isFinite(parsedLoserSeat) ? parsedLoserSeat : -1,
+      loserName: decodedName,
+      didIWin: room.winner === mySeat,
+    };
+  }
+
+  useEffect(() => {
+    if (!forfeitInfo || !config.roomCode || config.isSpectator) return;
+    const key = `${config.roomCode}-${room?.matchId || activeMatchIdRef.current || 'm'}-${room?.winner}`;
+    if (forfeitXpHandledRef.current === key) return;
+    forfeitXpHandledRef.current = key;
+    if (forfeitInfo.didIWin) {
+      soundEngine.winFanfare();
+    }
+    awardMatchXp({
+      gameId: config.gameId,
+      won: forfeitInfo.didIWin,
+      matchKey: `forfeit-${key}`,
+    });
+    if (forfeitInfo.didIWin && config.tournamentCode && config.tournamentMatchId) {
+      void reportTournamentMatchWinner({
+        tournamentCode: config.tournamentCode,
+        matchId: config.tournamentMatchId,
+        winnerId: getOrCreatePlayerId(),
+      });
+    }
+  }, [
+    forfeitInfo,
+    config.roomCode,
+    config.isSpectator,
+    config.gameId,
+    config.tournamentCode,
+    config.tournamentMatchId,
+    room?.matchId,
+    room?.winner,
+  ]);
   const pingColor =
     pingMs < 120
       ? 'bg-emerald-400 shadow-[0_0_8px_#34D399]'
@@ -460,10 +626,27 @@ export const GameShell: React.FC<Props> = ({
 
   const confirmAndExit = useCallback(() => {
     soundEngine.uiClick();
+    if (
+      config.mode === 'online' &&
+      config.roomCode &&
+      !config.isSpectator &&
+      isRoomSyncedRef.current &&
+      roomRef.current?.status === 'playing'
+    ) {
+      const pid = getOrCreatePlayerId();
+      const myName =
+        roomRef.current?.players?.[pid]?.name ||
+        config.playerNames[config.localPlayerIndex ?? 0] ||
+        'Player';
+      void forfeitOnlineRoom(config.roomCode, {
+        leavingPlayerId: pid,
+        leavingName: myName,
+      });
+    }
     setShowExitConfirm(false);
     setLandscapeMode(false);
     onExit();
-  }, [onExit]);
+  }, [onExit, config.mode, config.roomCode, config.isSpectator, config.playerNames, config.localPlayerIndex]);
 
   return (
     <GameShellLandscapeContext.Provider
@@ -745,16 +928,19 @@ export const GameShell: React.FC<Props> = ({
           </div>
         )}
 
-        {/* Left-Side Floating Live Chat, 20 Emojis & 5 Shared Voice Taunts + WebRTC Mic */}
+        {/* Left-Side Vertically Draggable Live Chat, 20 Emojis & 5 Shared Voice Taunts + WebRTC Mic */}
         <GameSocialDrawer
           config={config}
           open={socialOpen}
           onOpenChange={setSocialOpen}
           onSocialMetaChange={setSocialMeta}
+          isCssRotated={isCssRotated}
         />
 
         {/* 60 FPS Victory Particle Celebration Canvas Overlay */}
-        <VictoryCelebrationCanvas active={isRoomSynced && Boolean(victoryActive)} />
+        <VictoryCelebrationCanvas
+          active={isRoomSynced && (Boolean(victoryActive) || Boolean(forfeitInfo?.didIWin))}
+        />
 
         {/* Exit Match Confirmation Modal */}
         {showExitConfirm && (
@@ -810,11 +996,54 @@ export const GameShell: React.FC<Props> = ({
           />
         )}
 
-        {/* Rematch Voting Modal at Match End (hidden for spectators or before room sync) */}
+        {/* Forfeit Victory / Loss Overlay when an online player leaves or disconnects mid-match */}
+        {forfeitInfo && !rematchDismissed && (
+          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+            <div className="glass-panel rounded-2xl w-full max-w-sm p-6 text-center space-y-4 border border-amber-400/45 shadow-2xl">
+              {forfeitInfo.didIWin ? (
+                <Trophy className="w-14 h-14 text-amber-300 mx-auto drop-shadow-[0_0_18px_rgba(251,191,36,0.5)]" />
+              ) : (
+                <LogOut className="w-12 h-12 text-rose-400 mx-auto" />
+              )}
+              <div className="space-y-1.5">
+                <h3 className="font-display text-xl sm:text-2xl font-bold text-amber-100">
+                  {forfeitInfo.didIWin ? 'فزت بالمباراة! 🏆' : 'انتهت المباراة'}
+                </h3>
+                <p className="text-xs sm:text-sm text-slate-300">
+                  {forfeitInfo.didIWin
+                    ? `انسحب ${forfeitInfo.loserName} من المباراة، تم احتساب الفوز لك!`
+                    : `غادر ${forfeitInfo.loserName} المباراة وتم احتسابه خاسراً.`}
+                </p>
+              </div>
+              <div className="flex gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={confirmAndExit}
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-700 text-sm font-semibold text-slate-200 hover:bg-white/5 cursor-pointer"
+                >
+                  العودة للوبي
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundEngine.uiClick();
+                    if (config.roomCode) toggleRematchVote(config.roomCode, !me?.wantsRematch);
+                  }}
+                  className="flex-1 min-h-[44px] rounded-xl gold-button text-sm font-bold cursor-pointer"
+                >
+                  {me?.wantsRematch ? 'إلغاء الطلب' : 'لعب مرة أخرى'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Rematch Voting Modal at Match End (hidden for spectators, forfeit overlay, or before room sync) */}
         {config.mode === 'online' &&
           config.roomCode &&
           !config.isSpectator &&
           isRoomSynced &&
+          !forfeitInfo &&
           room?.status === 'finished' &&
           (!activeMatchIdRef.current ||
             !room.matchId ||

@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { GameLaunchConfig, KoutchinaMode, RoomData } from '../../types/game';
 import { GameShell } from '../../components/GameShell';
+import { CardHandCue, RealisticCardHandOverlay } from '../../components/RealisticCardHandOverlay';
 import { TableCustomizerPopover } from '../../components/TableCustomizerPopover';
 import { useCosmeticsPreferences, WOVEN_BAIZE_GRAIN_CSS } from '../../services/cosmeticsService';
 import { soundEngine } from '../../utils/soundEngine';
@@ -54,7 +55,7 @@ import {
   validateKomyMeld,
 } from './engine';
 import { PlayingCardView, SUIT_GLYPH } from './PlayingCardView';
-import { KOUTCHINA_MODES, KoutchinaDeckId, KoutchinaState, Suit } from './types';
+import { KOUTCHINA_MODES, KoutchinaDeckId, KoutchinaState, PlayingCard, Suit } from './types';
 
 interface Props {
   config: GameLaunchConfig;
@@ -85,6 +86,18 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
   const [estBidDraft, setEstBidDraft] = useState<number>(3);
   const [estTrumpDraft, setEstTrumpDraft] = useState<Suit>('spades');
   const [basraPopupToast, setBasraPopupToast] = useState<string | null>(null);
+  const [handCue, setHandCue] = useState<CardHandCue | null>(null);
+  const handCueIdRef = useRef<number>(0);
+
+  const triggerHandCue = (
+    action: 'place' | 'draw',
+    actor: 'self' | 'opponent',
+    card?: PlayingCard,
+    faceDown?: boolean
+  ) => {
+    handCueIdRef.current += 1;
+    setHandCue({ id: handCueIdRef.current, action, actor, card, faceDown });
+  };
 
   const [state, setState] = useState<KoutchinaState>(() =>
     createKoutchinaGame(initialMode, config.playerNames, config.playerCount)
@@ -243,12 +256,43 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
           incoming.turnId > turnIdRef.current ||
           incoming.mode !== stateRef.current.mode
         ) {
+          const isRemoteTurnUpdate =
+            !needsInitialSync &&
+            !needsSpectatorInit &&
+            incoming.turnId > turnIdRef.current &&
+            incoming.mode === stateRef.current.mode;
+          const prev = stateRef.current;
           spectatorHydratedRef.current = true;
           isRoomSyncedRef.current = true;
           setIsRoomSynced(true);
           soundEngine.cardFlick();
           setState(incoming);
           setSelectedKomyIds([]);
+
+          if (isRemoteTurnUpdate) {
+            const mySeat = config.mode === 'online' ? config.localPlayerIndex ?? 0 : 0;
+            if (prev.currentSeat !== mySeat) {
+              const wasDraw =
+                (incoming.mode === 'trenteEtUn' &&
+                  Boolean(incoming.trenteEtUn?.hasDrawn) &&
+                  !prev.trenteEtUn?.hasDrawn) ||
+                (incoming.mode === 'komy' &&
+                  Boolean(incoming.komy?.hasDrawn) &&
+                  !prev.komy?.hasDrawn) ||
+                incoming.mode === 'shayeb';
+              const shownCard =
+                incoming.mode === 'basra'
+                  ? incoming.basra?.tableCards[incoming.basra.tableCards.length - 1]
+                  : incoming.mode === 'trenteEtUn' && !wasDraw
+                  ? incoming.trenteEtUn?.discardPile[incoming.trenteEtUn.discardPile.length - 1]
+                  : incoming.mode === 'komy' && !wasDraw
+                  ? incoming.komy?.discardPile[incoming.komy.discardPile.length - 1]
+                  : incoming.mode === 'estimation'
+                  ? incoming.estimation?.currentTrick[incoming.estimation.currentTrick.length - 1]?.card
+                  : undefined;
+              triggerHandCue(wasDraw ? 'draw' : 'place', 'opponent', shownCard, wasDraw);
+            }
+          }
         }
       }
     );
@@ -277,6 +321,25 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
       const next = stepKoutchinaAI(state, config.difficulty);
       if (next !== state) {
         soundEngine.cardFlick();
+        const wasDraw =
+          (next.mode === 'trenteEtUn' &&
+            Boolean(next.trenteEtUn?.hasDrawn) &&
+            !state.trenteEtUn?.hasDrawn) ||
+          (next.mode === 'komy' &&
+            Boolean(next.komy?.hasDrawn) &&
+            !state.komy?.hasDrawn) ||
+          next.mode === 'shayeb';
+        const shownCard =
+          next.mode === 'basra'
+            ? next.basra?.tableCards[next.basra.tableCards.length - 1]
+            : next.mode === 'trenteEtUn' && !wasDraw
+            ? next.trenteEtUn?.discardPile[next.trenteEtUn.discardPile.length - 1]
+            : next.mode === 'komy' && !wasDraw
+            ? next.komy?.discardPile[next.komy.discardPile.length - 1]
+            : next.mode === 'estimation'
+            ? next.estimation?.currentTrick[next.estimation.currentTrick.length - 1]?.card
+            : undefined;
+        triggerHandCue(wasDraw ? 'draw' : 'place', 'opponent', shownCard, wasDraw);
         setState(next);
         syncOnline(next);
       }
@@ -572,6 +635,7 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
                         canPickShayeb
                           ? () => {
                               soundEngine.cardFlick();
+                              triggerHandCue('draw', 'self', undefined, true);
                               commitState(pickShayebCard(state, viewSeat, idx));
                             }
                           : undefined
@@ -638,6 +702,7 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
                       canActLocally && !state.trenteEtUn.hasDrawn
                         ? () => {
                             soundEngine.cardFlick();
+                            triggerHandCue('draw', 'self', undefined, true);
                             commitState(draw31Card(state, viewSeat, 'stock'));
                           }
                         : undefined
@@ -657,7 +722,10 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
                     onClick={
                       canActLocally && !state.trenteEtUn.hasDrawn
                         ? () => {
+                            const topDiscard =
+                              state.trenteEtUn!.discardPile[state.trenteEtUn!.discardPile.length - 1];
                             soundEngine.cardFlick();
+                            triggerHandCue('draw', 'self', topDiscard);
                             commitState(draw31Card(state, viewSeat, 'discard'));
                           }
                         : undefined
@@ -701,6 +769,7 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
                       canActLocally && !state.komy.hasDrawn
                         ? () => {
                             soundEngine.cardFlick();
+                            triggerHandCue('draw', 'self', undefined, true);
                             commitState(drawKomyCard(state, viewSeat, 'stock'));
                           }
                         : undefined
@@ -720,7 +789,10 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
                     onClick={
                       canActLocally && !state.komy.hasDrawn
                         ? () => {
+                            const topDiscard =
+                              state.komy!.discardPile[state.komy!.discardPile.length - 1];
                             soundEngine.cardFlick();
+                            triggerHandCue('draw', 'self', topDiscard);
                             commitState(drawKomyCard(state, viewSeat, 'discard'));
                           }
                         : undefined
@@ -750,7 +822,11 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
                         onClick={
                           canLayoff
                             ? () => {
+                                const layCard = (state.komy!.hands[viewSeat] || []).find(
+                                  (c) => c.id === selectedKomyIds[0]
+                                );
                                 soundEngine.cardSlap();
+                                triggerHandCue('place', 'self', layCard);
                                 commitState(
                                   layoffKomyCard(state, viewSeat, selectedKomyIds[0], m.id)
                                 );
@@ -779,7 +855,11 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
                     <button
                       type="button"
                       onClick={() => {
+                        const firstCard = (state.komy!.hands[viewSeat] || []).find((c) =>
+                          selectedKomyIds.includes(c.id)
+                        );
                         soundEngine.cardSlap();
+                        triggerHandCue('place', 'self', firstCard);
                         commitState(meldKomyCards(state, viewSeat, selectedKomyIds));
                       }}
                       className="min-h-[44px] px-4 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs cursor-pointer"
@@ -791,7 +871,11 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
                     <button
                       type="button"
                       onClick={() => {
+                        const discCard = (state.komy!.hands[viewSeat] || []).find(
+                          (c) => c.id === selectedKomyIds[0]
+                        );
                         soundEngine.cardFlick();
+                        triggerHandCue('place', 'self', discCard);
                         commitState(discardKomyCard(state, viewSeat, selectedKomyIds[0]));
                       }}
                       className="min-h-[44px] px-4 rounded-xl gold-button text-xs font-bold cursor-pointer"
@@ -939,6 +1023,7 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
                 highlightCard = cap.length > 0;
                 onCardClick = () => {
                   soundEngine.cardSlap();
+                  triggerHandCue('place', 'self', card);
                   commitState(playBasraCard(state, viewSeat, card.id));
                 };
               } else if (
@@ -949,6 +1034,7 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
                 highlightCard = true;
                 onCardClick = () => {
                   soundEngine.cardFlick();
+                  triggerHandCue('place', 'self', card);
                   commitState(discard31Card(state, viewSeat, card.id));
                 };
               } else if (state.mode === 'komy' && canActLocally && state.komy?.hasDrawn) {
@@ -972,6 +1058,7 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
                 if (legal) {
                   onCardClick = () => {
                     soundEngine.cardSlap();
+                    triggerHandCue('place', 'self', card);
                     commitState(playEstimationCard(state, viewSeat, card.id));
                   };
                 }
@@ -1199,6 +1286,7 @@ export const KoutchinaGame: React.FC<Props> = ({ config, onExit }) => {
             </div>
           </div>
         )}
+        <RealisticCardHandOverlay cue={handCue} deckId={deckId} />
         <TableCustomizerPopover
           isOpen={showTableCustomizer}
           onClose={() => setShowTableCustomizer(false)}

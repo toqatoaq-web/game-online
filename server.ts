@@ -19,6 +19,7 @@ import type {
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
+const SERVER_BOOT_ID = `srv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 const RECONNECT_GRACE_MS = 45_000;
 const STALE_ROOM_TTL_MS = 3 * 60 * 60 * 1000;
 const QUICK_MATCH_TTL_MS = 90_000;
@@ -85,6 +86,83 @@ const matchmakingQueue = new Map<string, Map<string, QuickMatchEntry>>();
 const playersStore = new Map<string, PlayerProfileRecord>();
 const clientStates = new Map<WebSocket, ClientSubscriptionState>();
 const pendingDisconnectTimers = new Map<string, NodeJS.Timeout>();
+const pendingForfeitTimers = new Map<string, NodeJS.Timeout>();
+
+function clearPendingForfeit(code: string, playerId: string): void {
+  const key = `${code}::${playerId}`;
+  const t = pendingForfeitTimers.get(key);
+  if (t) {
+    clearTimeout(t);
+    pendingForfeitTimers.delete(key);
+  }
+}
+
+function applyServerForfeit(
+  code: string,
+  leavingPlayerId: string,
+  leavingName?: string,
+  explicitWinnerSeat?: number
+): boolean {
+  const room = rooms.get(code);
+  if (!room || room.status !== 'playing') return false;
+  const sorted = Object.values(room.players || {}).sort((a, b) => a.seatIndex - b.seatIndex);
+  if (sorted.length < 2) return false;
+
+  const loser =
+    room.players[leavingPlayerId] ||
+    sorted.find((p) => !p.connected) ||
+    sorted[0];
+  const loserSeat = loser?.seatIndex ?? 0;
+  const cleanName = (leavingName || loser?.name || 'Player').trim() || 'Player';
+  const winnerPlayer =
+    typeof explicitWinnerSeat === 'number'
+      ? sorted.find((p) => p.seatIndex === explicitWinnerSeat)
+      : sorted.find((p) => p.id !== loser?.id && p.connected) ||
+        sorted.find((p) => p.seatIndex !== loserSeat);
+  if (!winnerPlayer) return false;
+
+  const now = Date.now();
+  const endReason = `forfeit:${loserSeat}:${encodeURIComponent(cleanName)}`;
+  if (loser && room.players[loser.id]) {
+    room.players[loser.id] = {
+      ...room.players[loser.id],
+      connected: false,
+      disconnectedAt: room.players[loser.id].disconnectedAt || now,
+    };
+  }
+  room.status = 'finished';
+  room.winner = winnerPlayer.seatIndex;
+  room.endReason = endReason;
+  room.lastAction = `${cleanName} انسحب من المباراة`;
+  room.updatedAt = now;
+  if (room.meta) {
+    room.meta.status = 'finished';
+    room.meta.winner = winnerPlayer.seatIndex;
+    room.meta.endReason = endReason;
+    room.meta.updatedAt = now;
+  }
+  schedulePersist();
+  broadcastRoom(code);
+  return true;
+}
+
+function scheduleServerForfeitIfActive(code: string, playerId: string): void {
+  const room = rooms.get(code);
+  if (!room || room.status !== 'playing' || room.gameState === null) return;
+  if (Object.keys(room.players || {}).length < 2) return;
+  const key = `${code}::${playerId}`;
+  if (pendingForfeitTimers.has(key)) return;
+  const timer = setTimeout(() => {
+    pendingForfeitTimers.delete(key);
+    if (hasOtherRoomSocket(code, playerId)) return;
+    const latest = rooms.get(code);
+    if (!latest || latest.status !== 'playing' || latest.gameState === null) return;
+    const player = latest.players[playerId];
+    if (!player || player.connected) return;
+    applyServerForfeit(code, playerId, player.name);
+  }, 6000);
+  pendingForfeitTimers.set(key, timer);
+}
 
 function generateCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -258,7 +336,7 @@ function notifyQuickMatchFound(
   }
 }
 
-function hasOtherRoomSocket(code: string, playerId: string, excludingWs: WebSocket): boolean {
+function hasOtherRoomSocket(code: string, playerId: string, excludingWs?: WebSocket): boolean {
   for (const [ws, st] of clientStates.entries()) {
     if (ws !== excludingWs && st.presenceRooms.get(code) === playerId) {
       return true;
@@ -464,6 +542,25 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, backend: 'server', ts: Date.now() });
+  });
+
+  app.get('/api/app-version', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    let buildId: string | null = null;
+    if (IS_PROD) {
+      try {
+        const versionPath = path.resolve(import.meta.dirname, 'dist', 'version.json');
+        if (fs.existsSync(versionPath)) {
+          const parsed = JSON.parse(fs.readFileSync(versionPath, 'utf-8')) as { buildId?: string };
+          if (typeof parsed?.buildId === 'string') {
+            buildId = parsed.buildId;
+          }
+        }
+      } catch {
+        // ignore read error
+      }
+    }
+    res.json({ buildId, serverBootId: SERVER_BOOT_ID });
   });
 
   // --------------------------------------------------------------------------
@@ -892,6 +989,7 @@ async function startServer() {
     const body = (req.body || {}) as { playerId?: string };
     const pid = body.playerId || '';
     if (room && pid && room.players[pid]) {
+      clearPendingForfeit(code, pid);
       const wasDisconnected = !room.players[pid].connected;
       room.players[pid] = {
         ...room.players[pid],
@@ -904,6 +1002,22 @@ async function startServer() {
       }
     }
     res.json({ ok: true, ts: Date.now() });
+  });
+
+  app.post('/api/rooms/:code/forfeit', (req, res) => {
+    const code = req.params.code.trim().toUpperCase();
+    const body = (req.body || {}) as {
+      leavingPlayerId?: string;
+      leavingName?: string;
+      winnerSeat?: number;
+    };
+    const pid = body.leavingPlayerId || '';
+    if (!pid) {
+      res.status(400).json({ ok: false, error: 'Missing leavingPlayerId' });
+      return;
+    }
+    const ok = applyServerForfeit(code, pid, body.leavingName, body.winnerSeat);
+    res.json({ ok, room: rooms.get(code) || null });
   });
 
   // --------------------------------------------------------------------------
@@ -1393,12 +1507,22 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(import.meta.dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (base === 'index.html' || base === 'sw.js' || base === 'version.json') {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/') || req.path === '/ws') {
         next();
         return;
       }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
@@ -1438,6 +1562,7 @@ async function startServer() {
             state.rooms.add(code);
             if (msg.playerId) {
               const pendingKey = `${code}::${msg.playerId}`;
+              clearPendingForfeit(code, msg.playerId);
               const pendingTimer = pendingDisconnectTimers.get(pendingKey);
               if (pendingTimer) {
                 clearTimeout(pendingTimer);
@@ -1495,6 +1620,7 @@ async function startServer() {
                       disconnectedAt: Date.now(),
                     };
                     broadcastRoom(code);
+                    scheduleServerForfeitIfActive(code, pid);
                   }
                 }, 1500);
                 pendingDisconnectTimers.set(pendingKey, timer);
@@ -1583,6 +1709,7 @@ async function startServer() {
               disconnectedAt: Date.now(),
             };
             broadcastRoom(code);
+            scheduleServerForfeitIfActive(code, pid);
           }
         }
       }

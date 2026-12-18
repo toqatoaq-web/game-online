@@ -112,7 +112,7 @@ export const TableCustomizerPopover: React.FC<Props> = ({
           {showDiceSkin && (
             <section className="space-y-2">
               <div className="text-xs font-bold text-amber-200">
-                شكل الزهر · 3D Dice Skin
+                شكل الزهر · 5 أشكال هندسية متناسقة مع الطاولات
               </div>
               <div className="space-y-2">
                 {DICE_SKIN_PRESETS.map((skin) => {
@@ -132,24 +132,40 @@ export const TableCustomizerPopover: React.FC<Props> = ({
                       }`}
                     >
                       <span
-                        className="w-9 h-9 rounded-lg shrink-0 border flex items-center justify-center shadow"
+                        className="w-9 h-9 shrink-0 flex items-center justify-center shadow relative"
                         style={{
                           background: skin.swatchCss,
-                          borderColor:
-                            skin.id === 'crystal'
-                              ? 'rgba(56,189,248,0.85)'
-                              : 'rgba(212,175,55,0.65)',
+                          border: `1.5px solid ${skin.swatchBorderColor}`,
+                          borderRadius: skin.clipPath ? undefined : skin.shapeRadius,
+                          clipPath: skin.clipPath,
+                          boxShadow: skin.faceShadow,
                         }}
                       >
+                        {skin.hasCornerStuds && (
+                          <>
+                            <span
+                              className="w-1 h-1 rounded-full absolute top-0.5 left-0.5"
+                              style={{ background: skin.cornerStudColor }}
+                            />
+                            <span
+                              className="w-1 h-1 rounded-full absolute top-0.5 right-0.5"
+                              style={{ background: skin.cornerStudColor }}
+                            />
+                            <span
+                              className="w-1 h-1 rounded-full absolute bottom-0.5 left-0.5"
+                              style={{ background: skin.cornerStudColor }}
+                            />
+                            <span
+                              className="w-1 h-1 rounded-full absolute bottom-0.5 right-0.5"
+                              style={{ background: skin.cornerStudColor }}
+                            />
+                          </>
+                        )}
                         <span
                           className="w-2.5 h-2.5 rounded-full"
                           style={{
-                            background:
-                              skin.id === 'crystal'
-                                ? '#fef9c3'
-                                : '#b91c1c',
-                            boxShadow:
-                              skin.id === 'crystal' ? '0 0 6px #fef08a' : undefined,
+                            background: skin.swatchPipColor,
+                            boxShadow: skin.pipShadow,
                           }}
                         />
                       </span>

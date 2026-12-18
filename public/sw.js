@@ -21,8 +21,18 @@ self.addEventListener('install', (event) => {
       .then((cache) =>
         Promise.allSettled(CORE_ASSETS.map((url) => cache.add(url)))
       )
-      .then(() => self.skipWaiting())
+      .then(() => {
+        if (!self.registration.active) {
+          return self.skipWaiting();
+        }
+      })
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -43,12 +53,13 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  // Bypass non-HTTP schemes, Vite dev modules, live backend API/WS routes, and Firebase / Google APIs
+  // Bypass non-HTTP schemes, version manifest, Vite dev modules, live backend API/WS routes, and Firebase / Google APIs
   if (
     !url.protocol.startsWith('http') ||
     url.hostname.includes('firebaseio.com') ||
     url.hostname.includes('firebasedatabase.app') ||
     url.hostname.includes('googleapis.com') ||
+    url.pathname === '/version.json' ||
     url.pathname.startsWith('/api/') ||
     url.pathname === '/ws' ||
     url.pathname.startsWith('/src/') ||

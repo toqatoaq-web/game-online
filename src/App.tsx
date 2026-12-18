@@ -13,6 +13,8 @@ import {
   subscribePlayerProfile,
 } from './services/playerProfileService';
 import { PWAInstallButton, OfflineIndicator } from './components/PWAInstallButton';
+import { AppUpdateModal } from './components/AppUpdateModal';
+import { useAppUpdate } from './hooks/useAppUpdate';
 import { FirebaseConfigModal } from './components/FirebaseConfigModal';
 import { ModeSelectorModal } from './components/ModeSelectorModal';
 import { MultiplayerModal } from './components/MultiplayerModal';
@@ -146,6 +148,7 @@ export default function App() {
   const [profile, setProfile] = useState<PlayerProfile>(() => loadPlayerProfile());
   const [muted, setMuted] = useState(() => soundEngine.isMuted());
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
+  const { updateAvailable, isUpdating, applyUpdate } = useAppUpdate(profile.playerId);
 
   const firebaseConfigured = firebaseReady || isFirebaseConfigured();
   const levelProgress = getLevelProgress(profile.xp);
@@ -556,6 +559,11 @@ export default function App() {
       />
 
       <OfflineIndicator />
+      <AppUpdateModal
+        isOpen={updateAvailable && !activeLaunch}
+        isUpdating={isUpdating}
+        onUpdateNow={applyUpdate}
+      />
     </div>
   );
 }

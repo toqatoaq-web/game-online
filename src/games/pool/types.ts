@@ -17,9 +17,9 @@ export interface CueStickSpec {
   id: CueArtVariant;
   name: string;
   subtitle: string;
-  powerMultiplier: number; // 0.94 - 1.20
-  aimLength: number; // 1.20 - 2.35
-  spinControl: number; // 0.85 - 1.38
+  powerMultiplier: number; // 0.94 - 1.28
+  aimLength: number; // 1.45 - 2.65
+  spinControl: number; // 0.95 - 1.50
   shotTimerSec: number; // 28 - 46
   shaftColor: string;
   buttColor: string;

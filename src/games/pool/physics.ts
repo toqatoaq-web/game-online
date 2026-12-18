@@ -289,13 +289,13 @@ export function stepPhysics(
               const dirY = a.id === 0 ? ny : -ny;
               const transfer = Math.abs(velAlongNormal);
               // Topspin pushes cue ball forward along impact normal; backspin pulls it backward
-              cue.vx += dirX * activeSpin.follow * transfer * 0.42;
-              cue.vy += dirY * activeSpin.follow * transfer * 0.42;
+              cue.vx += dirX * activeSpin.follow * transfer * 0.5;
+              cue.vy += dirY * activeSpin.follow * transfer * 0.5;
               // Slight throw from English
               const perpX = -dirY;
               const perpY = dirX;
-              obj.vx += perpX * activeSpin.english * transfer * 0.06;
-              obj.vy += perpY * activeSpin.english * transfer * 0.06;
+              obj.vx += perpX * activeSpin.english * transfer * 0.065;
+              obj.vy += perpY * activeSpin.english * transfer * 0.065;
             }
 
             const impactSpeed = Math.abs(velAlongNormal);
@@ -321,6 +321,9 @@ export interface AimPreview {
   objectEndY: number;
   cueDeflectX: number;
   cueDeflectY: number;
+  railBounceEndX?: number;
+  railBounceEndY?: number;
+  pocketLockedId: number | null;
 }
 
 export function computeAimPreview(
@@ -334,10 +337,11 @@ export function computeAimPreview(
 
   const dx = Math.cos(angle);
   const dy = Math.sin(angle);
-  const maxDist = 520 * aimScale;
+  const maxDist = 560 * aimScale;
 
   let bestT = maxDist;
   let hitBall: PoolBall | null = null;
+  let hitWallAxis: 'x' | 'y' | null = null;
 
   // Ray vs wall bounds
   const minX = BALL_R + 12;
@@ -345,10 +349,34 @@ export function computeAimPreview(
   const minY = BALL_R + 12;
   const maxY = TABLE_H - BALL_R - 12;
 
-  if (dx > 0.0001) bestT = Math.min(bestT, (maxX - cue.x) / dx);
-  if (dx < -0.0001) bestT = Math.min(bestT, (minX - cue.x) / dx);
-  if (dy > 0.0001) bestT = Math.min(bestT, (maxY - cue.y) / dy);
-  if (dy < -0.0001) bestT = Math.min(bestT, (minY - cue.y) / dy);
+  if (dx > 0.0001) {
+    const t = (maxX - cue.x) / dx;
+    if (t < bestT) {
+      bestT = t;
+      hitWallAxis = 'x';
+    }
+  }
+  if (dx < -0.0001) {
+    const t = (minX - cue.x) / dx;
+    if (t < bestT) {
+      bestT = t;
+      hitWallAxis = 'x';
+    }
+  }
+  if (dy > 0.0001) {
+    const t = (maxY - cue.y) / dy;
+    if (t < bestT) {
+      bestT = t;
+      hitWallAxis = 'y';
+    }
+  }
+  if (dy < -0.0001) {
+    const t = (minY - cue.y) / dy;
+    if (t < bestT) {
+      bestT = t;
+      hitWallAxis = 'y';
+    }
+  }
 
   // Ray vs sphere (radius 2 * BALL_R)
   const combinedR = BALL_R * 2;
@@ -364,6 +392,7 @@ export function computeAimPreview(
       if (t > 0 && t < bestT) {
         bestT = t;
         hitBall = b;
+        hitWallAxis = null;
       }
     }
   }
@@ -372,6 +401,15 @@ export function computeAimPreview(
   const ghostY = cue.y + dy * bestT;
 
   if (!hitBall) {
+    let railBounceEndX: number | undefined;
+    let railBounceEndY: number | undefined;
+    if (hitWallAxis && aimScale >= 1.75) {
+      const reflX = hitWallAxis === 'x' ? -dx : dx;
+      const reflY = hitWallAxis === 'y' ? -dy : dy;
+      const bounceLen = Math.min(280, (aimScale - 1.35) * 185);
+      railBounceEndX = ghostX + reflX * bounceLen;
+      railBounceEndY = ghostY + reflY * bounceLen;
+    }
     return {
       cueEndX: ghostX,
       cueEndY: ghostY,
@@ -382,17 +420,37 @@ export function computeAimPreview(
       objectEndY: ghostY,
       cueDeflectX: ghostX,
       cueDeflectY: ghostY,
+      railBounceEndX,
+      railBounceEndY,
+      pocketLockedId: null,
     };
   }
 
   const nx = (hitBall.x - ghostX) / combinedR;
   const ny = (hitBall.y - ghostY) / combinedR;
-  const objLen = 110 * aimScale;
+  const objLen = 135 * aimScale;
 
-  // Tangent cue deflection adjusted slightly by topspin/backspin
+  // Deterministic pocket alignment check along object ball trajectory (nx, ny)
+  let pocketLockedId: number | null = null;
+  let clampedObjLen = objLen;
+  for (const p of POCKETS) {
+    const px = p.x - hitBall.x;
+    const py = p.y - hitBall.y;
+    const along = px * nx + py * ny;
+    if (along > 0 && along <= objLen + p.r) {
+      const perp = Math.abs(px * ny - py * nx);
+      if (perp <= p.r * 0.78) {
+        pocketLockedId = p.id;
+        clampedObjLen = Math.min(objLen, along);
+        break;
+      }
+    }
+  }
+
+  // Tangent cue deflection adjusted accurately by topspin/backspin
   const dot = dx * nx + dy * ny;
-  let defX = dx - dot * nx + nx * spin.y * 0.35;
-  let defY = dy - dot * ny + ny * spin.y * 0.35;
+  let defX = dx - dot * nx + nx * spin.y * 0.4;
+  let defY = dy - dot * ny + ny * spin.y * 0.4;
   const defMag = Math.hypot(defX, defY) || 1;
   defX /= defMag;
   defY /= defMag;
@@ -403,10 +461,11 @@ export function computeAimPreview(
     targetBallId: hitBall.id,
     ghostX,
     ghostY,
-    objectEndX: hitBall.x + nx * objLen,
-    objectEndY: hitBall.y + ny * objLen,
-    cueDeflectX: ghostX + defX * 70 * aimScale,
-    cueDeflectY: ghostY + defY * 70 * aimScale,
+    objectEndX: hitBall.x + nx * clampedObjLen,
+    objectEndY: hitBall.y + ny * clampedObjLen,
+    cueDeflectX: ghostX + defX * 76 * aimScale,
+    cueDeflectY: ghostY + defY * 76 * aimScale,
+    pocketLockedId,
   };
 }
 

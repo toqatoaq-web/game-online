@@ -1112,6 +1112,151 @@ export async function updateRoomState<TState>(
   notifyLocalListeners(cleanCode, updated);
 }
 
+export async function forfeitOnlineRoom(
+  code: string,
+  params?: {
+    leavingPlayerId?: string;
+    leavingName?: string;
+    winnerSeat?: number;
+  }
+): Promise<void> {
+  const cleanCode = code.trim().toUpperCase();
+  if (!cleanCode) return;
+  const leavingId = params?.leavingPlayerId || getOrCreatePlayerId();
+  const now = Date.now();
+
+  if (isFirebaseConnected() && firebaseDb) {
+    try {
+      const snap = await get(ref(firebaseDb, `rooms/${cleanCode}`));
+      if (!snap.exists()) return;
+      const room = normalizeRoomData(snap.val());
+      if (!room || room.status !== 'playing') return;
+
+      const sortedPlayers = Object.values(room.players || {}).sort(
+        (a, b) => a.seatIndex - b.seatIndex
+      );
+      if (sortedPlayers.length < 2) return;
+
+      const loser =
+        room.players[leavingId] ||
+        sortedPlayers.find((p) => !p.connected) ||
+        sortedPlayers[0];
+      const loserSeat = loser?.seatIndex ?? 0;
+      const loserName = (params?.leavingName || loser?.name || 'Player').trim() || 'Player';
+
+      const winnerPlayer =
+        typeof params?.winnerSeat === 'number'
+          ? sortedPlayers.find((p) => p.seatIndex === params.winnerSeat)
+          : sortedPlayers.find((p) => p.id !== loser?.id && p.connected) ||
+            sortedPlayers.find((p) => p.seatIndex !== loserSeat);
+      if (!winnerPlayer) return;
+
+      const endReason = `forfeit:${loserSeat}:${encodeURIComponent(loserName)}`;
+      const updates: Record<string, unknown> = {
+        'meta/status': 'finished',
+        'meta/winner': winnerPlayer.seatIndex,
+        'meta/endReason': endReason,
+        'meta/updatedAt': now,
+        lastAction: `${loserName} انسحب من المباراة`,
+      };
+      if (loser && room.players[loser.id]) {
+        updates[`players/${loser.id}/connected`] = false;
+        updates[`players/${loser.id}/disconnectedAt`] = now;
+      }
+      await update(ref(firebaseDb, `rooms/${cleanCode}`), updates);
+    } catch {
+      // ignore transient disconnect forfeit failure
+    }
+    return;
+  }
+
+  if (isServerBackendConnected() || (await ensureServerBackendChecked())) {
+    await serverApiJson(`/api/rooms/${cleanCode}/forfeit`, {
+      method: 'POST',
+      body: JSON.stringify({
+        leavingPlayerId: leavingId,
+        leavingName: params?.leavingName,
+        winnerSeat: params?.winnerSeat,
+      }),
+    }).catch(() => {});
+    return;
+  }
+
+  const rooms = readLocalRooms();
+  const current = rooms[cleanCode];
+  if (!current || current.status !== 'playing') return;
+  const sortedPlayers = Object.values(current.players || {}).sort(
+    (a, b) => a.seatIndex - b.seatIndex
+  );
+  if (sortedPlayers.length < 2) return;
+  const loser = current.players[leavingId] || sortedPlayers[0];
+  const winnerPlayer =
+    typeof params?.winnerSeat === 'number'
+      ? sortedPlayers.find((p) => p.seatIndex === params.winnerSeat)
+      : sortedPlayers.find((p) => p.id !== loser.id);
+  if (!winnerPlayer) return;
+  const loserName = (params?.leavingName || loser.name || 'Player').trim() || 'Player';
+  const endReason = `forfeit:${loser.seatIndex}:${encodeURIComponent(loserName)}`;
+  const updated: RoomData = {
+    ...current,
+    status: 'finished',
+    winner: winnerPlayer.seatIndex,
+    endReason,
+    lastAction: `${loserName} انسحب من المباراة`,
+    updatedAt: now,
+    meta: current.meta
+      ? {
+          ...current.meta,
+          status: 'finished',
+          winner: winnerPlayer.seatIndex,
+          endReason,
+          updatedAt: now,
+        }
+      : undefined,
+  };
+  rooms[cleanCode] = updated;
+  writeLocalRooms(rooms);
+  notifyLocalListeners(cleanCode, updated);
+}
+
+export function forfeitOnlineRoomBeacon(
+  code: string,
+  leavingPlayerId: string,
+  leavingName: string
+): void {
+  const cleanCode = code.trim().toUpperCase();
+  if (!cleanCode) return;
+
+  if (isFirebaseConnected()) {
+    void forfeitOnlineRoom(cleanCode, { leavingPlayerId, leavingName });
+    return;
+  }
+
+  const url = `/api/rooms/${cleanCode}/forfeit`;
+
+  if (isServerBackendConnected() && typeof navigator !== 'undefined' && navigator.sendBeacon) {
+    const body = JSON.stringify({ leavingPlayerId, leavingName });
+    try {
+      const sent = navigator.sendBeacon(
+        url,
+        new Blob([body], { type: 'application/json' })
+      );
+      if (sent) return;
+    } catch {
+      // fallback to keepalive fetch
+    }
+  }
+
+  if (isServerBackendConnected()) {
+    void fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ leavingPlayerId, leavingName }),
+      keepalive: true,
+    }).catch(() => {});
+  }
+}
+
 export async function sendRoomReaction(
   code: string,
   senderName: string,

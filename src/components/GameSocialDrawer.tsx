@@ -47,6 +47,7 @@ interface Props {
     micEnabled: boolean;
     latestBanner: FloatingSocialBanner | null;
   }) => void;
+  isCssRotated?: boolean;
 }
 
 export const GameSocialDrawer: React.FC<Props> = ({
@@ -54,6 +55,7 @@ export const GameSocialDrawer: React.FC<Props> = ({
   open: controlledOpen,
   onOpenChange,
   onSocialMetaChange,
+  isCssRotated = false,
 }) => {
   const [internalOpen, setInternalOpen] = useState(false);
   const open = controlledOpen !== undefined ? controlledOpen : internalOpen;
@@ -74,6 +76,28 @@ export const GameSocialDrawer: React.FC<Props> = ({
   const [voiceError, setVoiceError] = useState('');
   const [centerBanner, setCenterBanner] = useState<FloatingSocialBanner | null>(null);
   const [ludoStripBanner, setLudoStripBanner] = useState<FloatingSocialBanner | null>(null);
+  const [chatOffsetY, setChatOffsetY] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem('majlis_chat_btn_offset_y_v1');
+      const num = saved ? Number(saved) : 0;
+      return Number.isFinite(num) ? Math.max(-240, Math.min(240, num)) : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const chatDragRef = useRef<{
+    pointerId: number | null;
+    startClientX: number;
+    startClientY: number;
+    startOffset: number;
+    moved: boolean;
+  }>({
+    pointerId: null,
+    startClientX: 0,
+    startClientY: 0,
+    startOffset: 0,
+    moved: false,
+  });
 
   const openRef = useRef(open);
   openRef.current = open;
@@ -281,32 +305,91 @@ export const GameSocialDrawer: React.FC<Props> = ({
 
   return (
     <>
-      {/* Left-Edge Circular Trigger Button (hidden in Ludo, which renders its own trigger above the board) */}
+      {/* Left-Edge Vertically Draggable Circular Trigger Button (hidden in Ludo, which renders its own trigger) */}
       {config.gameId !== 'ludo' && (
-        <button
-          type="button"
-          onClick={() => {
-            soundEngine.uiClick();
-            setOpen((v) => !v);
-            setHasUnread(false);
+        <div
+          className="fixed left-2 top-1/2 -translate-y-1/2 z-[45]"
+          style={{
+            transform: `translateY(${chatOffsetY}px)`,
           }}
-          aria-label="Open Chat and Taunts"
-          className={`fixed left-2 top-1/2 -translate-y-1/2 z-[45] w-11 h-11 min-w-[44px] min-h-[44px] rounded-full glass-panel border shadow-[0_6px_24px_rgba(0,0,0,0.6)] flex items-center justify-center hover:bg-slate-800/90 active:scale-95 transition cursor-pointer ${
-            localSpeaking
-              ? 'border-emerald-400 text-emerald-300 ring-2 ring-emerald-400/60'
-              : 'border-amber-400/45 text-amber-200'
-          }`}
         >
-          <MessageCircle className="w-5 h-5" />
-          {hasUnread && !open && (
-            <span className="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-slate-950 animate-pulse" />
-          )}
-          {micEnabled && (
-            <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 border border-slate-950 flex items-center justify-center">
-              <Mic className="w-2 h-2 text-slate-950" />
-            </span>
-          )}
-        </button>
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              chatDragRef.current = {
+                pointerId: e.pointerId,
+                startClientX: e.clientX,
+                startClientY: e.clientY,
+                startOffset: chatOffsetY,
+                moved: false,
+              };
+            }}
+            onPointerMove={(e) => {
+              const d = chatDragRef.current;
+              if (d.pointerId !== e.pointerId) return;
+              // When GameShell is CSS-rotated +90deg clockwise, container +Y aligns with physical -X
+              const rawDeltaY = isCssRotated
+                ? d.startClientX - e.clientX
+                : e.clientY - d.startClientY;
+              const maxSpan =
+                typeof window !== 'undefined'
+                  ? Math.max(90, Math.min(260, Math.floor((isCssRotated ? window.innerWidth : window.innerHeight) * 0.36)))
+                  : 180;
+              if (Math.abs(rawDeltaY) > 6 || Math.hypot(e.clientX - d.startClientX, e.clientY - d.startClientY) > 6) {
+                d.moved = true;
+              }
+              const next = Math.max(-maxSpan, Math.min(maxSpan, d.startOffset + rawDeltaY));
+              setChatOffsetY(next);
+            }}
+            onPointerUp={(e) => {
+              const d = chatDragRef.current;
+              if (d.pointerId !== e.pointerId) return;
+              d.pointerId = null;
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+              if (d.moved) {
+                try {
+                  localStorage.setItem('majlis_chat_btn_offset_y_v1', String(Math.round(chatOffsetY)));
+                } catch {
+                  // ignore
+                }
+              }
+            }}
+            onPointerCancel={(e) => {
+              if (chatDragRef.current.pointerId === e.pointerId) {
+                chatDragRef.current.pointerId = null;
+              }
+            }}
+            onClick={() => {
+              if (chatDragRef.current.moved) {
+                chatDragRef.current.moved = false;
+                return;
+              }
+              soundEngine.uiClick();
+              setOpen((v) => !v);
+              setHasUnread(false);
+            }}
+            aria-label="Open Chat and Taunts (Drag vertically to move)"
+            title="اسحب لأعلى أو أسفل لتغيير المكان"
+            className={`relative w-11 h-11 min-w-[44px] min-h-[44px] rounded-full glass-panel border shadow-[0_6px_24px_rgba(0,0,0,0.6)] flex items-center justify-center hover:bg-slate-800/90 active:scale-95 transition-colors cursor-grab active:cursor-grabbing touch-none select-none ${
+              localSpeaking
+                ? 'border-emerald-400 text-emerald-300 ring-2 ring-emerald-400/60'
+                : 'border-amber-400/45 text-amber-200'
+            }`}
+          >
+            <MessageCircle className="w-5 h-5" />
+            {hasUnread && !open && (
+              <span className="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-slate-950 animate-pulse" />
+            )}
+            {micEnabled && (
+              <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 border border-slate-950 flex items-center justify-center">
+                <Mic className="w-2 h-2 text-slate-950" />
+              </span>
+            )}
+          </button>
+        </div>
       )}
 
       {/* Center-Screen Floating Message / Taunt / Emoji Toast (Visible for 2 seconds across all games) */}

@@ -1,7 +1,12 @@
 import { useEffect, useState } from 'react';
 
 export type TableFeltId = 'emerald' | 'blue' | 'burgundy' | 'obsidian';
-export type DiceSkinId = 'ivory' | 'gold' | 'crystal';
+export type DiceSkinId =
+  | 'rosePearl'
+  | 'lapisOctagon'
+  | 'emeraldPrism'
+  | 'walnutBrass'
+  | 'mahoganyCrown';
 export type VictoryFxId = 'fireworks' | 'coins' | 'crowns';
 
 export interface TableFeltSpec {
@@ -23,6 +28,20 @@ export interface DiceSkinSpec {
   nameEn: string;
   subtitle: string;
   swatchCss: string;
+  shapeRadius: string;
+  clipPath?: string;
+  faceBg: string;
+  faceBorder: string;
+  faceShadow: string;
+  innerRingBorder?: string;
+  innerRingRadius?: string;
+  hasCornerStuds?: boolean;
+  cornerStudColor?: string;
+  pipAccentBg: string;
+  pipNormalBg: string;
+  pipShadow: string;
+  swatchBorderColor: string;
+  swatchPipColor: string;
 }
 
 export interface VictoryFxSpec {
@@ -90,27 +109,111 @@ export const TABLE_FELT_PRESETS: TableFeltSpec[] = [
 
 export const DICE_SKIN_PRESETS: DiceSkinSpec[] = [
   {
-    id: 'ivory',
-    nameAr: 'عاجي كلاسيكي',
-    nameEn: 'Classic Ivory',
-    subtitle: 'عاجي مصقول · نقاط حمراء لـ 1 و 6',
-    swatchCss: 'linear-gradient(145deg, #fffef9 0%, #f8f5ec 60%, #dfd5be 100%)',
+    id: 'rosePearl',
+    nameAr: 'لؤلؤة وردية دائرية',
+    nameEn: 'Rose Pearl Cushion',
+    subtitle: 'يناسب الرخام الوردي · حواف دائرية ناعمة ونقاط ياقوتية',
+    swatchCss: 'radial-gradient(circle at 35% 30%, #fff7f8 0%, #f5d8de 58%, #d69ca8 100%)',
+    shapeRadius: '34%',
+    faceBg: 'radial-gradient(circle at 32% 28%, #fffafb 0%, #f7dfe4 56%, #d9a7b2 100%)',
+    faceBorder: '1.5px solid rgba(159, 59, 82, 0.55)',
+    faceShadow:
+      '0 6px 14px rgba(0,0,0,0.45), inset 0 2px 3px rgba(255,255,255,0.95), inset 0 -3px 5px rgba(136,19,55,0.28)',
+    innerRingBorder: '1px solid rgba(212, 175, 55, 0.55)',
+    innerRingRadius: '30%',
+    pipAccentBg: 'radial-gradient(circle at 35% 35%, #fb7185 0%, #9f1239 85%, #4c0519 100%)',
+    pipNormalBg: 'radial-gradient(circle at 35% 35%, #64172b 0%, #2b0711 100%)',
+    pipShadow: 'inset 0 1px 1.5px rgba(0,0,0,0.75), 0 0.75px 0 rgba(255,255,255,0.85)',
+    swatchBorderColor: 'rgba(212, 175, 55, 0.75)',
+    swatchPipColor: '#9f1239',
   },
   {
-    id: 'gold',
-    nameAr: 'ذهبي ملكي',
-    nameEn: '24K Royal Gold',
-    subtitle: 'ذهب عيار 24 · لمعة ملكية ونقاط ياقوتية',
-    swatchCss: 'linear-gradient(135deg, #fce38a 0%, #d4af37 52%, #997a15 100%)',
+    id: 'lapisOctagon',
+    nameAr: 'لازورد مثمّن',
+    nameEn: 'Lapis Octagon Gem',
+    subtitle: 'يناسب الرخام الأزرق · قصّة مثمنة فاخرة بإطار ذهبي',
+    swatchCss: 'linear-gradient(135deg, #2b59b5 0%, #16337a 55%, #091742 100%)',
+    shapeRadius: '10%',
+    clipPath:
+      'polygon(24% 0%, 76% 0%, 100% 24%, 100% 76%, 76% 100%, 24% 100%, 0% 76%, 0% 24%)',
+    faceBg: 'linear-gradient(145deg, #3264c4 0%, #183680 54%, #0a1b4a 100%)',
+    faceBorder: '1.5px solid #e5c158',
+    faceShadow:
+      '0 6px 14px rgba(3, 12, 40, 0.65), inset 0 2px 3px rgba(191, 219, 254, 0.45), inset 0 -3px 5px rgba(4, 11, 35, 0.75)',
+    innerRingBorder: '1px solid rgba(236, 201, 99, 0.55)',
+    innerRingRadius: '18%',
+    pipAccentBg: 'radial-gradient(circle at 35% 35%, #fef9c3 0%, #f59e0b 80%, #92400e 100%)',
+    pipNormalBg: 'radial-gradient(circle at 35% 35%, #ffffff 0%, #dbeafe 85%, #93c5fd 100%)',
+    pipShadow: '0 0 5px rgba(253, 224, 71, 0.7), inset 0 -1px 1px rgba(15, 23, 42, 0.5)',
+    swatchBorderColor: '#e5c158',
+    swatchPipColor: '#fde047',
   },
   {
-    id: 'crystal',
-    nameAr: 'كريستال مضيء',
-    nameEn: 'Luminous Crystal',
-    subtitle: 'زجاج ياقوتي مضيء · نقاط ذهبية متوهجة',
-    swatchCss: 'linear-gradient(135deg, rgba(56,189,248,0.65) 0%, rgba(14,165,233,0.45) 55%, rgba(3,105,161,0.75) 100%)',
+    id: 'emeraldPrism',
+    nameAr: 'زمرد مشطوف الزوايا',
+    nameEn: 'Emerald Bevel Prism',
+    subtitle: 'يناسب الرخام الزمردي · حواف مشطوفة مع إطار ماسي',
+    swatchCss: 'linear-gradient(145deg, #1b5e4a 0%, #0d362a 55%, #051712 100%)',
+    shapeRadius: '6px',
+    clipPath:
+      'polygon(16% 0%, 84% 0%, 100% 16%, 100% 84%, 84% 100%, 16% 100%, 0% 84%, 0% 16%)',
+    faceBg: 'linear-gradient(145deg, #1c624d 0%, #0d382b 56%, #051a14 100%)',
+    faceBorder: '1.5px solid rgba(167, 243, 208, 0.65)',
+    faceShadow:
+      '0 6px 14px rgba(0,0,0,0.6), inset 0 2px 3px rgba(167, 243, 208, 0.35), inset 0 -3px 5px rgba(2, 16, 12, 0.85)',
+    innerRingBorder: '1px dashed rgba(212, 175, 55, 0.62)',
+    innerRingRadius: '8px',
+    pipAccentBg: 'radial-gradient(circle at 35% 35%, #fef08a 0%, #eab308 80%, #854d0e 100%)',
+    pipNormalBg: 'radial-gradient(circle at 35% 35%, #ecfdf5 0%, #6ee7b7 82%, #059669 100%)',
+    pipShadow: '0 0 4px rgba(110, 231, 183, 0.55), inset 0 1px 1px rgba(0,0,0,0.6)',
+    swatchBorderColor: '#6ee7b7',
+    swatchPipColor: '#fde047',
+  },
+  {
+    id: 'walnutBrass',
+    nameAr: 'جوز نحاسي مربع',
+    nameEn: 'Walnut Brass Square',
+    subtitle: 'يناسب خشب الجوز · زوايا مربعة مرصعة بمسامير نحاسية',
+    swatchCss: 'linear-gradient(145deg, #a67847 0%, #694220 55%, #381e0b 100%)',
+    shapeRadius: '4px',
+    faceBg: 'linear-gradient(145deg, #9c6f40 0%, #643d1d 55%, #361c0a 100%)',
+    faceBorder: '1.5px solid #d4af37',
+    faceShadow:
+      '0 6px 14px rgba(0,0,0,0.58), inset 0 1.5px 2px rgba(245, 208, 169, 0.45), inset 0 -3px 5px rgba(25, 10, 2, 0.78)',
+    hasCornerStuds: true,
+    cornerStudColor: '#f3d27a',
+    pipAccentBg: 'radial-gradient(circle at 35% 35%, #fef08a 0%, #d97706 85%, #78350f 100%)',
+    pipNormalBg: 'radial-gradient(circle at 35% 35%, #fffdf7 0%, #f4ebd9 75%, #c7b089 100%)',
+    pipShadow: 'inset 0 1px 1.5px rgba(45, 20, 5, 0.75), 0 0.75px 0 rgba(255, 236, 179, 0.5)',
+    swatchBorderColor: '#d4af37',
+    swatchPipColor: '#fffdf7',
+  },
+  {
+    id: 'mahoganyCrown',
+    nameAr: 'ماهوغني مقوّس ملكي',
+    nameEn: 'Mahogany Crown Shield',
+    subtitle: 'يناسب الخشب الوردي · شكل مقوّس مزخرف ونقاط عاجية',
+    swatchCss: 'linear-gradient(145deg, #8b2d22 0%, #52130c 55%, #2a0704 100%)',
+    shapeRadius: '28% / 14%',
+    faceBg: 'linear-gradient(145deg, #8d2f23 0%, #53140d 54%, #2b0704 100%)',
+    faceBorder: '1.5px solid #f3d27a',
+    faceShadow:
+      '0 6px 14px rgba(0,0,0,0.6), inset 0 2px 3px rgba(254, 202, 202, 0.35), inset 0 -3px 5px rgba(20, 2, 0, 0.85)',
+    innerRingBorder: '1px solid rgba(243, 210, 122, 0.6)',
+    innerRingRadius: '22% / 10%',
+    hasCornerStuds: true,
+    cornerStudColor: '#fde68a',
+    pipAccentBg: 'radial-gradient(circle at 35% 35%, #fef3c7 0%, #f59e0b 80%, #b45309 100%)',
+    pipNormalBg: 'radial-gradient(circle at 35% 35%, #fffef9 0%, #f5e9d6 80%, #d4be98 100%)',
+    pipShadow: 'inset 0 1px 1.5px rgba(60, 10, 5, 0.75), 0 0.75px 0 rgba(255, 224, 178, 0.45)',
+    swatchBorderColor: '#f3d27a',
+    swatchPipColor: '#fef3c7',
   },
 ];
+
+export function getDiceSkinSpec(id: DiceSkinId): DiceSkinSpec {
+  return DICE_SKIN_PRESETS.find((p) => p.id === id) || DICE_SKIN_PRESETS[0];
+}
 
 export const VICTORY_FX_PRESETS: VictoryFxSpec[] = [
   {
@@ -173,7 +276,10 @@ export function getTableFeltSpec(id: TableFeltId): TableFeltSpec {
 
 export function loadDiceSkinId(): DiceSkinId {
   const raw = readStorage(DICE_STORAGE_KEY);
-  return DICE_SKIN_PRESETS.some((p) => p.id === raw) ? (raw as DiceSkinId) : 'ivory';
+  if (raw === 'ivory') return 'rosePearl';
+  if (raw === 'gold') return 'walnutBrass';
+  if (raw === 'crystal') return 'lapisOctagon';
+  return DICE_SKIN_PRESETS.some((p) => p.id === raw) ? (raw as DiceSkinId) : 'rosePearl';
 }
 
 export function saveDiceSkinId(id: DiceSkinId): void {

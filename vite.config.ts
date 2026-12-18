@@ -5,7 +5,12 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  const appBuildId = `build-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
   return {
+    define: {
+      __APP_BUILD_ID__: JSON.stringify(appBuildId),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -26,20 +31,31 @@ export default defineConfig(() => {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
 
-          // Inject built JS/CSS bundle URLs into dist/sw.js so SW precaches the app shell cleanly
+          if (fs.existsSync(distDir)) {
+            fs.writeFileSync(
+              path.resolve(distDir, 'version.json'),
+              JSON.stringify({buildId: appBuildId, builtAt: new Date().toISOString()}),
+              'utf-8'
+            );
+          }
+
+          // Inject built JS/CSS bundle URLs and unique build cache name into dist/sw.js
           const swPath = path.resolve(distDir, 'sw.js');
           const bundleDir = path.resolve(distDir, 'assets');
-          if (fs.existsSync(swPath) && fs.existsSync(bundleDir)) {
-            const bundleFiles = fs
-              .readdirSync(bundleDir)
-              .filter((f) => /\.(js|css|woff2?|svg|png)$/i.test(f))
-              .map((f) => `/assets/${f}`);
-            const swSrc = fs.readFileSync(swPath, 'utf-8');
-            const updatedSw = swSrc.replace(
-              '/*__PRECACHE_BUNDLES__*/[]',
-              JSON.stringify(bundleFiles)
-            );
-            fs.writeFileSync(swPath, updatedSw, 'utf-8');
+          if (fs.existsSync(swPath)) {
+            let swSrc = fs.readFileSync(swPath, 'utf-8');
+            swSrc = swSrc.replace("'amir-games-v6'", JSON.stringify(`amir-games-${appBuildId}`));
+            if (fs.existsSync(bundleDir)) {
+              const bundleFiles = fs
+                .readdirSync(bundleDir)
+                .filter((f) => /\.(js|css|woff2?|svg|png)$/i.test(f))
+                .map((f) => `/assets/${f}`);
+              swSrc = swSrc.replace(
+                '/*__PRECACHE_BUNDLES__*/[]',
+                JSON.stringify(bundleFiles)
+              );
+            }
+            fs.writeFileSync(swPath, swSrc, 'utf-8');
           }
         },
       },
